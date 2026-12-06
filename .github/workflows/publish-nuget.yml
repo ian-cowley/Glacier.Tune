@@ -22,6 +22,7 @@ jobs:
     env:
       DOTNET_CLI_TELEMETRY_OPTOUT: 1
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+      GLACIER_CPU_VNNI: "0"
 
     steps:
       - uses: actions/checkout@v4

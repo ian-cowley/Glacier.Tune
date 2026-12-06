@@ -1,5 +1,9 @@
 # Changelog
 
+## v1.7.1
+
+- Aligned `Glacier.Gpu` (`1.3.0`), `Glacier.Inference` (`1.11.0`), and `Glacier.Tensor` (`1.1.4`) package dependencies.
+
 ## v1.7.0
 
 - **Direct Preference Optimization (`DpoTrainer` / `DpoLoss` / `DpoDataset`):** Added DPO and conservative cDPO preference training in `Glacier.Tune.Trainer` with JSONL loading, `'DPRF'` reference log-probability caching, `AdamW` gradient clipping, and Native AOT `DpoJsonContext`.
