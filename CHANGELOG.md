@@ -1,5 +1,9 @@
 # Changelog
 
+## v1.7.3 (2026-12-07)
+
+- Aligned `Glacier.Inference` package dependency to `1.12.0`.
+
 ## v1.7.2
 
 - Aligned `Glacier.Tensor` (`1.2.0`) package dependency.
