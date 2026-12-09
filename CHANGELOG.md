@@ -1,5 +1,9 @@
 # Changelog
 
+## v1.8.1 (2026-12-09)
+
+- Aligned `Glacier.Inference` package dependency to `1.13.1`.
+
 ## v1.8.0 (2026-12-09)
 
 - **Label-Free MDL Bits-Per-Byte Continual-Learning Gate (`BpbConsolidationGate`):** Added Native AOT-safe `BpbConsolidationGate`, `BpbGateOptions`, `BpbTokenSample`, and `BpbConsolidationGateReport` powered by `Glacier.Inference 1.13.0` (`TokenSurprisalScorer`) to accept consolidated/tuned checkpoints only when held-out domain bits-per-byte improves without general anchor regression.
