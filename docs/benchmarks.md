@@ -1,56 +1,84 @@
 # Glacier.Tune Benchmarks
 
-All numbers below come from physical hardware runs using `Glacier.Tune.Benchmarks` or recorded physical GPU training telemetry.
+All numbers below come from physical hardware runs using `Glacier.Tune.Benchmarks` or recorded GPU telemetry.
 
-## Test Environment
+## Test Environments
 
-- **CPU:** AMD Ryzen AI 9 HX 370 (12 cores / 24 threads, Zen 5, AVX-512)
-- **GPU:** NVIDIA GeForce RTX 4060 Laptop GPU (8 GB GDDR6, `sm_89`)
-- **RAM:** 31 GB
-- **OS:** Windows 11 (`10.0.26300.0`)
-- **Runtime:** `.NET 10.0.15` (`.NET SDK 11.0.100`, Release x64)
+- **Windows 11 Laptop:** AMD Ryzen AI 9 HX 370 (12 cores / 24 threads, AVX-512), NVIDIA GeForce RTX 4060 Laptop GPU (`8 GB GDDR6`, `sm_89`), AMD Radeon 890M (`gfx1150`), `.NET 10.0.16` (`.NET SDK 11.0.101`, Release x64).
+- **Linux EVO-X1 (Fedora 45):** AMD Ryzen AI 9 HX 370, AMD Radeon 890M (`gfx1150`, `64 GiB UMA`), ROCm `7.2.53211`, `.NET SDK 10.0.115` (Release x64).
 
 ## Reproduce Locally
 
 ```bash
-# Fast console kernel microbenchmarks
+# Run fast console microbenchmarks and dual-GPU training step benchmarks
 dotnet run --project benchmarks/Glacier.Tune.Benchmarks/Glacier.Tune.Benchmarks.csproj -c Release
 
-# BenchmarkDotNet suite (LoraKernels, FusedCrossEntropyLoss, RoPEKernel, SwiGluKernel)
+# Run the BenchmarkDotNet suite
 dotnet run --project benchmarks/Glacier.Tune.Benchmarks/Glacier.Tune.Benchmarks.csproj -c Release -- --bdn
 ```
 
 ---
 
-## 1. Executed Kernel Microbenchmarks (Release, `.NET 10.0.15`)
+## 1. End-to-End LoRA Training Step Benchmarks (`GpuTrainingBenchmarks`)
+
+Measured over 10 steady-state steps (`ForwardLossAndBackward` + `StatefulAdamW.Step` + `ZeroGrad`) on a 4-layer `Q4_K` Qwen2 model (`D=512, FFN=1024, Hq=8, Hkv=4, V=4096, Rank=16`). All backends converged on the same `Loss=8.3178`.
+
+| Hardware & Backend | Target / Warp | `T=128` Step (ms) | `T=128` Tok/s | `T=256` Step (ms) | `T=256` Tok/s |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| **Windows CPU SIMD** (`Ryzen AI 9 HX 370`) | `AVX-512` | `66.53 ms` | `1,924` | `89.39 ms` | `2,864` |
+| **Windows RTX 4060 CUDA** (`nvcuda.dll`) | `sm_89`, `warp=32` | **27.83 ms** | **4,599** | **50.18 ms** | **5,102** |
+| **Windows Radeon 890M HIP** (`amdhip64.dll`) | `gfx1150`, `warp=32` | `42.89 ms` | `2,984` | `80.93 ms` | `3,163` |
+| **Fedora 45 CPU SIMD** (`EVO-X1`) | `AVX-512` | `85.48 ms` | `1,497` | `80.06 ms` | `3,198` |
+| **Fedora 45 Radeon 890M HIP** (`libamdhip64.so.7`) | `gfx1150`, `warp=32` | **32.47 ms** | **3,943** | **72.43 ms** | **3,534** |
+
+---
+
+## 2. Numerical Parity Verification (Radeon 890M HIP vs CPU & RTX 4060 CUDA)
+
+Measured via `GradientAndGpuParityTests` on Windows 11 (`RTX 4060 CUDA` vs `Radeon 890M HIP` vs CPU reference):
+
+| Comparison & Scope | Loss Diff | Max Rel Err | Min Cosine Sim |
+| :--- | ---: | ---: | ---: |
+| **HIP vs CUDA** (`F32`, `64/128/64`, fwd+bwd grads) | `2.384E-07` | `2.527E-04` | `1.000000` |
+| **HIP vs CUDA** (`Q8_0`, `64/128/64`, checkpointed grads) | `4.768E-07` | `2.794E-04` | `1.000000` |
+| **HIP vs CUDA** (`Q4_0`, `64/128/4608`, multi-tile CE grads) | `0.000E+00` | `6.031E-05` | `1.000000` |
+| **HIP vs CUDA** (`Q4_K`, `256/512/64`, checkpointed grads) | `0.000E+00` | `4.045E-06` | `1.000000` |
+| **HIP vs CPU** (`RMSNorm` Fwd / Bwd) | — | `3.092E-08` / `5.121E-08` | `1.000000` |
+| **HIP vs CPU** (`CrossEntropy` multi-tile `V=4608`) | `0.000E+00` | `5.797E-07` | `1.000000` |
+| **HIP vs CPU** (`LoRA` Fwd / dX / gradA / gradB) | — | `2.147E-07` max | `1.000000` |
+| **HIP vs CUDA** (`Q4_0` GEMM Fwd / Bwd) | — | `0.000E+00` / `0.000E+00` | `1.000000` |
+
+---
+
+## 3. Executed CPU Kernel Microbenchmarks (Release, `.NET 10.0.16`, Windows 11)
 
 ### LoRA Delta & Backward (`LoraKernels`, `InFeatures=3584, OutFeatures=3584`)
 
 | Sequence Length | Rank | Forward (`ApplyLoraDelta`) | Backward (`Backward`) |
 | :---: | :---: | ---: | ---: |
-| `128` | `8` | `2.210 ms` | `7.178 ms` |
-| `128` | `16` | `2.101 ms` | `6.380 ms` |
-| `512` | `8` | `4.605 ms` | `8.629 ms` |
-| `512` | `16` | `1.434 ms` | `7.957 ms` |
+| `128` | `8` | `2.326 ms` | `7.377 ms` |
+| `128` | `16` | `2.104 ms` | `6.888 ms` |
+| `512` | `8` | `1.310 ms` | `7.802 ms` |
+| `512` | `16` | `1.561 ms` | `5.450 ms` |
 
 ### Vocabulary Cross-Entropy, RoPE, SwiGLU, DPO & Dream Filter
 
 | Kernel | Parameters | Forward / Call | Backward |
 | :--- | :--- | ---: | ---: |
-| `FusedCrossEntropyLoss` | `T=128, D=3584, V=1024` (`F32`) | **12.068 ms** | *(included)* |
-| `FusedCrossEntropyLoss` | `T=128, D=3584, V=4096` (`F32`) | **88.780 ms** | *(included)* |
-| `FusedCrossEntropyLoss` | `T=128, D=3584, V=32000` (`F32`) | **705.042 ms** | *(included)* |
-| `RoPEKernel` | `T=128, Hq=28, Hkv=4, D=128` | **89.0 us** | **88.8 us** |
-| `RoPEKernel` | `T=512, Hq=28, Hkv=4, D=128` | **397.2 us** | **398.1 us** |
-| `SwiGluKernel` | `T=128, Dffn=18944` (`2.42M` elem) | **0.416 ms** | **1.009 ms** |
-| `SwiGluKernel` | `T=512, Dffn=18944` (`9.70M` elem) | **2.594 ms** | **4.884 ms` |
-| `DpoLoss.Compute` | `1,000,000` iterations | **29.65 ns / call** | — |
-| `DreamQualityFilter.CosineSimilarity` | `D=1024`, `200,000` iterations | **64.15 ns / call** | — |
-| `DreamQualityFilter.ComputeScore` | `D=1024` + 64-char Levenshtein (`20,000` iters) | **0.273 us / call** | — |
+| `FusedCrossEntropyLoss` | `T=128, D=3584, V=1024` (`F32`) | **12.702 ms** | *(included)* |
+| `FusedCrossEntropyLoss` | `T=128, D=3584, V=4096` (`F32`) | **92.672 ms** | *(included)* |
+| `FusedCrossEntropyLoss` | `T=128, D=3584, V=32000` (`F32`) | **733.720 ms** | *(included)* |
+| `RoPEKernel` | `T=128, Hq=28, Hkv=4, D=128` | **90.6 us** | **95.0 us** |
+| `RoPEKernel` | `T=512, Hq=28, Hkv=4, D=128` | **429.8 us** | **414.6 us** |
+| `SwiGluKernel` | `T=128, Dffn=18944` (`2.42M` elem) | **0.472 ms** | **1.020 ms** |
+| `SwiGluKernel` | `T=512, Dffn=18944` (`9.70M` elem) | **2.694 ms** | **5.057 ms** |
+| `DpoLoss.Compute` | `1,000,000` iterations | **30.16 ns / call** | — |
+| `DreamQualityFilter.CosineSimilarity` | `D=1024`, `200,000` iterations | **64.51 ns / call** | — |
+| `DreamQualityFilter.ComputeScore` | `D=1024` + 64-char Levenshtein (`20,000` iters) | **0.274 us / call** | — |
 
 ---
 
-## 2. Historical Physical 7B LoRA Run (Pre-v1.0.7 Telemetry)
+## 4. Historical Physical 7B LoRA Run (Pre-v1.0.7 Telemetry)
 
 Recorded on physical NVIDIA GeForce RTX 4060 Laptop GPU (8 GB VRAM) + AMD Ryzen AI 9 HX 370 using `Glacier.Tune.Demo` with `Qwen2.5-7B-Instruct-1M-Q4_K_M.gguf` (`4.36 GB` GGUF, `40,370,176` trainable LoRA parameters at `r=16, alpha=32`, max seq length `512`) over a 10-step run before v1.0.7 added full frozen base-weight transpose-GEMM backpropagation (`dX += dY * W_base`):
 

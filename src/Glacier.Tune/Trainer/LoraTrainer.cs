@@ -267,10 +267,14 @@ public sealed class LoraTrainer : IDisposable
                     onStep?.Invoke(result);
 
                     string vramInfo = "";
-                    if (CuDriver.IsAvailable() && CuDriver.MemGetInfo(out nuint freeBytes, out nuint totalBytes) == 0)
+                    if (_model.IsGpuAccelerated && Glacier.Tune.Gpu.GpuLoraEngine.Current is { } activeGpu)
                     {
-                        double usedMb = (totalBytes - freeBytes) / (1024.0 * 1024.0);
-                        vramInfo = $" | VRAM: {usedMb:F0} MB";
+                        var (freeBytes, totalBytes) = activeGpu.GetMemoryInfo();
+                        if (totalBytes > 0)
+                        {
+                            double usedMb = (totalBytes - freeBytes) / (1024.0 * 1024.0);
+                            vramInfo = $" | VRAM: {usedMb:F0} MB";
+                        }
                     }
 
                     string logLine = $"[Epoch {epoch,2}/{_args.Epochs}] Step {globalStep,4}/{totalSteps} | " +

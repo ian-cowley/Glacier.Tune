@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.9.0 (2026-12-13)
+
+- **Dual-Backend NVIDIA CUDA & AMD ROCm/HIP Training (`GpuLoraEngine` + `NativeGpuDriver`):** Refactored `GpuLoraEngine`, `GpuLoraEngine.Forward.cs`, `GpuLoraEngine.Backward.cs`, `GpuLoraEngine.Memory.cs`, `GgufLoraModel`, `LoraAdapter`, and `LoraTrainer` to dispatch through `Glacier.Inference.Gpu.NativeGpuDriver`, supporting both NVIDIA CUDA (`nvcuda.dll` / `libcuda.so.1`) and AMD ROCm/HIP (`amdhip64.dll` / `libamdhip64.so`) with explicit `GpuLoraBackend` (`Auto`, `Cuda`, `Hip`) and `"hip"` / `"rocm"` / `"amd"` / `"cuda"` device selectors.
+- **Wave32 / Wave64 Portable Backward Kernels (`hip_compat.cuh` + `tune_bwd.hsaco`):** Ported `tune_bwd.cu` using `hip_compat.cuh` with compile-time wavefront width (`GLACIER_WARP_SIZE`) and 32-lane subwarp reductions (`glacier_subwarp32_reduce_sum`). Added `build_tune_kernels_hip.sh` (`-mcode-object-version=4`) targeting Wave32 (`gfx1150`, `gfx1100`, `gfx1200`) and Wave64 (`gfx90a`, `gfx942`), plus embedded `tune_bwd.hsaco`.
+- **Cross-Vendor Hardware Parity & Benchmarks:** Added AMD HIP vs CPU and AMD HIP vs RTX 4060 CUDA parity tests across `F32`, `Q4_0`, `Q8_0`, and `Q4_K`, plus `GpuTrainingBenchmarks` comparing CPU SIMD, RTX 4060 CUDA, and Radeon 890M HIP.
+
 ## v1.8.1 (2026-12-09)
 
 - Aligned `Glacier.Inference` package dependency to `1.13.1`.

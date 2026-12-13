@@ -7,10 +7,16 @@ using Glacier.Gpu.Drivers;
 using Glacier.Inference.Gpu;
 using Glacier.Tensor.Core;
 using Glacier.Tune.Model;
-using CuDriver = Glacier.Inference.Gpu.CuDriver;
 
 public sealed unsafe partial class GpuLoraEngine
 {
+    private GpuDeviceType ResolveBufferDeviceType() =>
+        _driver.IsHip
+            ? (_driver.ArchString.StartsWith("gfx115", StringComparison.OrdinalIgnoreCase)
+                ? GpuDeviceType.AmdIntegratedApu
+                : GpuDeviceType.AmdDiscrete)
+            : GpuDeviceType.NvidiaDiscrete;
+
     public DeviceResidentTensor<float> AllocateResident(params ReadOnlySpan<int> shape)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
@@ -19,18 +25,18 @@ public sealed unsafe partial class GpuLoraEngine
         int elemCount = checked((int)elemCountLong);
         nuint bytes = checked((nuint)(elemCountLong * sizeof(float)));
 
-        _gpu.MakeCurrent();
-        IntPtr dPtr = _gpu.AllocateDevice(bytes);
+        _driver.MakeCurrent();
+        IntPtr dPtr = _driver.AllocateDevice(bytes);
         var buf = new GpuBuffer<float>(
             dPtr,
             (ulong)dPtr,
             elemCount,
-            GpuDeviceType.NvidiaDiscrete,
+            ResolveBufferDeviceType(),
             freeAction: ptr =>
             {
-                if (_disposed || _gpu.Handle == IntPtr.Zero) return;
-                CuDriver.CtxSetCurrent(_gpu.Handle);
-                _gpu.FreeDevice(ptr);
+                if (_disposed || _driver.Handle == IntPtr.Zero) return;
+                _driver.MakeCurrent();
+                _driver.FreeDevice(ptr);
             });
         return new DeviceResidentTensor<float>(buf, s, Shape8.ComputeContiguousStrides(in s), 0);
     }
@@ -40,12 +46,12 @@ public sealed unsafe partial class GpuLoraEngine
         ObjectDisposedException.ThrowIf(_disposed, this);
         var s = new Shape8(shape);
         int elemCount = checked((int)s.ElementCount);
-        _gpu.MakeCurrent();
+        _driver.MakeCurrent();
         var buf = new GpuBuffer<float>(
             dPtr,
             (ulong)dPtr,
             elemCount,
-            GpuDeviceType.NvidiaDiscrete,
+            ResolveBufferDeviceType(),
             freeAction: static _ => { });
         return new DeviceResidentTensor<float>(buf, s, Shape8.ComputeContiguousStrides(in s), 0);
     }
@@ -54,11 +60,11 @@ public sealed unsafe partial class GpuLoraEngine
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentNullException.ThrowIfNull(tensor);
-        _gpu.MakeCurrent();
+        _driver.MakeCurrent();
         nuint bytes = checked((nuint)((long)tensor.ElementCount * sizeof(float)));
         if (bytes > 0)
         {
-            CuDriver.Check(CuDriver.MemsetD8(tensor.DevicePointer, 0, bytes), "MemsetD8(ZeroResident)");
+            _driver.Check(_driver.MemsetD8(tensor.DevicePointer, 0, bytes), "MemsetD8(ZeroResident)");
         }
     }
 
@@ -69,8 +75,8 @@ public sealed unsafe partial class GpuLoraEngine
         nuint bytes = checked((nuint)((long)dst.ElementCount * sizeof(float)));
         if (bytes > 0)
         {
-            _gpu.MakeCurrent();
-            _gpu.CopyToDevice(dst.DevicePointer, (IntPtr)pSrc, bytes);
+            _driver.MakeCurrent();
+            _driver.CopyToDevice(dst.DevicePointer, (IntPtr)pSrc, bytes);
         }
     }
 
@@ -81,15 +87,15 @@ public sealed unsafe partial class GpuLoraEngine
         nuint bytes = checked((nuint)((long)src.ElementCount * sizeof(float)));
         if (bytes > 0)
         {
-            _gpu.MakeCurrent();
-            _gpu.CopyToHost((IntPtr)pDst, src.DevicePointer, bytes);
+            _driver.MakeCurrent();
+            _driver.CopyToHost((IntPtr)pDst, src.DevicePointer, bytes);
         }
     }
 
     public void BeginResidentStep(IEnumerable<LoraAdapter> adapters)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        _gpu.MakeCurrent();
+        _driver.MakeCurrent();
         lock (_scratchLock)
         {
             foreach (var adapter in adapters)
@@ -102,20 +108,20 @@ public sealed unsafe partial class GpuLoraEngine
                 {
                     state = new LoraGpuBuffers
                     {
-                        DA = _gpu.AllocateDevice(aBytes),
-                        DB = _gpu.AllocateDevice(bBytes),
-                        DGradA = _gpu.AllocateDevice(aBytes),
-                        DGradB = _gpu.AllocateDevice(bBytes),
+                        DA = _driver.AllocateDevice(aBytes),
+                        DB = _driver.AllocateDevice(bBytes),
+                        DGradA = _driver.AllocateDevice(aBytes),
+                        DGradB = _driver.AllocateDevice(bBytes),
                         ABytes = aBytes,
                         BBytes = bBytes
                     };
                     _loraBuffers[adapter] = state;
                 }
 
-                _gpu.CopyToDevice(state.DA, (IntPtr)adapter.AdapterA.DataPointer, aBytes);
-                _gpu.CopyToDevice(state.DB, (IntPtr)adapter.AdapterB.DataPointer, bBytes);
-                CuDriver.Check(CuDriver.MemsetD8(state.DGradA, 0, aBytes), "MemsetD8(dGradA)");
-                CuDriver.Check(CuDriver.MemsetD8(state.DGradB, 0, bBytes), "MemsetD8(dGradB)");
+                _driver.CopyToDevice(state.DA, (IntPtr)adapter.AdapterA.DataPointer, aBytes);
+                _driver.CopyToDevice(state.DB, (IntPtr)adapter.AdapterB.DataPointer, bBytes);
+                _driver.Check(_driver.MemsetD8(state.DGradA, 0, aBytes), "MemsetD8(dGradA)");
+                _driver.Check(_driver.MemsetD8(state.DGradB, 0, bBytes), "MemsetD8(dGradB)");
             }
         }
     }
@@ -123,7 +129,7 @@ public sealed unsafe partial class GpuLoraEngine
     public void EndResidentStep(IEnumerable<LoraAdapter> adapters)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        _gpu.MakeCurrent();
+        _driver.MakeCurrent();
 
         int maxElems = 0;
         foreach (var adapter in adapters)
@@ -147,12 +153,12 @@ public sealed unsafe partial class GpuLoraEngine
 
                         if (adapter.AdapterA.Grad != null)
                         {
-                            _gpu.CopyToHost((IntPtr)pScratch, state.DGradA, state.ABytes);
+                            _driver.CopyToHost((IntPtr)pScratch, state.DGradA, state.ABytes);
                             AddSpan(adapter.AdapterA.Grad.DataPointer, pScratch, (int)adapter.AdapterA.ElementCount);
                         }
                         if (adapter.AdapterB.Grad != null)
                         {
-                            _gpu.CopyToHost((IntPtr)pScratch, state.DGradB, state.BBytes);
+                            _driver.CopyToHost((IntPtr)pScratch, state.DGradB, state.BBytes);
                             AddSpan(adapter.AdapterB.Grad.DataPointer, pScratch, (int)adapter.AdapterB.ElementCount);
                         }
                     }
@@ -178,9 +184,9 @@ public sealed unsafe partial class GpuLoraEngine
         nuint needed = checked((nuint)((long)seqLen * rank * sizeof(float)));
         if (needed > _loraTempCap)
         {
-            _gpu.FreeDevice(_dLoraTemp);
+            _driver.FreeDevice(_dLoraTemp);
             _loraTempCap = needed * 2;
-            _dLoraTemp = _gpu.AllocateDevice(_loraTempCap);
+            _dLoraTemp = _driver.AllocateDevice(_loraTempCap);
         }
     }
 
@@ -189,47 +195,47 @@ public sealed unsafe partial class GpuLoraEngine
         int cap = Math.Max(16, validCount);
         if (cap <= _ceTokenCap) return;
 
-        _gpu.FreeDevice(_dCeMax);
-        _gpu.FreeDevice(_dCeArgMax);
-        _gpu.FreeDevice(_dCeSumOther);
-        _gpu.FreeDevice(_dCeTargetLogits);
-        _gpu.FreeDevice(_dCeInvDenom);
-        _gpu.FreeDevice(_dCeLosses);
-        _gpu.FreeDevice(_dCeTargetIds);
+        _driver.FreeDevice(_dCeMax);
+        _driver.FreeDevice(_dCeArgMax);
+        _driver.FreeDevice(_dCeSumOther);
+        _driver.FreeDevice(_dCeTargetLogits);
+        _driver.FreeDevice(_dCeInvDenom);
+        _driver.FreeDevice(_dCeLosses);
+        _driver.FreeDevice(_dCeTargetIds);
 
         _ceTokenCap = cap * 2;
         nuint c = (nuint)_ceTokenCap;
-        _dCeMax = _gpu.AllocateDevice(c * sizeof(float));
-        _dCeArgMax = _gpu.AllocateDevice(c * sizeof(int));
-        _dCeSumOther = _gpu.AllocateDevice(c * sizeof(double));
-        _dCeTargetLogits = _gpu.AllocateDevice(c * sizeof(float));
-        _dCeInvDenom = _gpu.AllocateDevice(c * sizeof(double));
-        _dCeLosses = _gpu.AllocateDevice(c * sizeof(float));
-        _dCeTargetIds = _gpu.AllocateDevice(c * sizeof(int));
+        _dCeMax = _driver.AllocateDevice(c * sizeof(float));
+        _dCeArgMax = _driver.AllocateDevice(c * sizeof(int));
+        _dCeSumOther = _driver.AllocateDevice(c * sizeof(double));
+        _dCeTargetLogits = _driver.AllocateDevice(c * sizeof(float));
+        _dCeInvDenom = _driver.AllocateDevice(c * sizeof(double));
+        _dCeLosses = _driver.AllocateDevice(c * sizeof(float));
+        _dCeTargetIds = _driver.AllocateDevice(c * sizeof(int));
     }
 
     private void EnsureFfnCapacity(nuint normBytes, nuint ffnBytes)
     {
         if (normBytes > _ffnNormXCap)
         {
-            _gpu.FreeDevice(_dFfnNormX);
-            _gpu.FreeDevice(_dFfnDownOut);
+            _driver.FreeDevice(_dFfnNormX);
+            _driver.FreeDevice(_dFfnDownOut);
             _ffnNormXCap = normBytes * 2;
             _ffnDownOutCap = _ffnNormXCap;
-            _dFfnNormX = _gpu.AllocateDevice(_ffnNormXCap);
-            _dFfnDownOut = _gpu.AllocateDevice(_ffnNormXCap);
+            _dFfnNormX = _driver.AllocateDevice(_ffnNormXCap);
+            _dFfnDownOut = _driver.AllocateDevice(_ffnNormXCap);
         }
         if (ffnBytes > _ffnGateCap)
         {
-            _gpu.FreeDevice(_dFfnGate);
-            _gpu.FreeDevice(_dFfnUp);
-            _gpu.FreeDevice(_dFfnHidden);
+            _driver.FreeDevice(_dFfnGate);
+            _driver.FreeDevice(_dFfnUp);
+            _driver.FreeDevice(_dFfnHidden);
             _ffnGateCap = ffnBytes * 2;
             _ffnUpCap = _ffnGateCap;
             _ffnHiddenCap = _ffnGateCap;
-            _dFfnGate = _gpu.AllocateDevice(_ffnGateCap);
-            _dFfnUp = _gpu.AllocateDevice(_ffnGateCap);
-            _dFfnHidden = _gpu.AllocateDevice(_ffnGateCap);
+            _dFfnGate = _driver.AllocateDevice(_ffnGateCap);
+            _dFfnUp = _driver.AllocateDevice(_ffnGateCap);
+            _dFfnHidden = _driver.AllocateDevice(_ffnGateCap);
         }
     }
 
@@ -237,27 +243,27 @@ public sealed unsafe partial class GpuLoraEngine
     {
         if (normBytes > _ffnNormXCap)
         {
-            _gpu.FreeDevice(_dFfnNormX);
-            _gpu.FreeDevice(_dFfnDownOut);
+            _driver.FreeDevice(_dFfnNormX);
+            _driver.FreeDevice(_dFfnDownOut);
             _ffnNormXCap = normBytes * 2;
             _ffnDownOutCap = _ffnNormXCap;
-            _dFfnNormX = _gpu.AllocateDevice(_ffnNormXCap);
-            _dFfnDownOut = _gpu.AllocateDevice(_ffnNormXCap);
+            _dFfnNormX = _driver.AllocateDevice(_ffnNormXCap);
+            _dFfnDownOut = _driver.AllocateDevice(_ffnNormXCap);
         }
         if (qBytes > _qBufCap)
         {
-            _gpu.FreeDevice(_dQBuf);
+            _driver.FreeDevice(_dQBuf);
             _qBufCap = qBytes * 2;
-            _dQBuf = _gpu.AllocateDevice(_qBufCap);
+            _dQBuf = _driver.AllocateDevice(_qBufCap);
         }
         if (kvBytes > _kBufCap)
         {
-            _gpu.FreeDevice(_dKBuf);
-            _gpu.FreeDevice(_dVBuf);
+            _driver.FreeDevice(_dKBuf);
+            _driver.FreeDevice(_dVBuf);
             _kBufCap = kvBytes * 2;
             _vBufCap = _kBufCap;
-            _dKBuf = _gpu.AllocateDevice(_kBufCap);
-            _dVBuf = _gpu.AllocateDevice(_kBufCap);
+            _dKBuf = _driver.AllocateDevice(_kBufCap);
+            _dVBuf = _driver.AllocateDevice(_kBufCap);
         }
     }
 
@@ -271,49 +277,49 @@ public sealed unsafe partial class GpuLoraEngine
 
         if (attnOutBytes > _qBufCap)
         {
-            _gpu.FreeDevice(_dQBuf);
+            _driver.FreeDevice(_dQBuf);
             _qBufCap = attnOutBytes * 2;
-            _dQBuf = _gpu.AllocateDevice(_qBufCap);
+            _dQBuf = _driver.AllocateDevice(_qBufCap);
         }
         if (kvBytes > _kBufCap)
         {
-            _gpu.FreeDevice(_dKBuf);
-            _gpu.FreeDevice(_dVBuf);
+            _driver.FreeDevice(_dKBuf);
+            _driver.FreeDevice(_dVBuf);
             _kBufCap = kvBytes * 2;
             _vBufCap = _kBufCap;
-            _dKBuf = _gpu.AllocateDevice(_kBufCap);
-            _dVBuf = _gpu.AllocateDevice(_kBufCap);
+            _dKBuf = _driver.AllocateDevice(_kBufCap);
+            _dVBuf = _driver.AllocateDevice(_kBufCap);
         }
 
         if (attnOutBytes > _attnOutCap)
         {
-            _gpu.FreeDevice(_dAttnOut);
+            _driver.FreeDevice(_dAttnOut);
             _attnOutCap = attnOutBytes * 2;
-            _dAttnOut = _gpu.AllocateDevice(_attnOutCap);
+            _dAttnOut = _driver.AllocateDevice(_attnOutCap);
         }
         if (lseBytes > _attnLseCap)
         {
-            _gpu.FreeDevice(_dAttnLse);
-            _gpu.FreeDevice(_dAttnD);
+            _driver.FreeDevice(_dAttnLse);
+            _driver.FreeDevice(_dAttnD);
             _attnLseCap = lseBytes * 2;
             _attnDCap = _attnLseCap;
-            _dAttnLse = _gpu.AllocateDevice(_attnLseCap);
-            _dAttnD = _gpu.AllocateDevice(_attnDCap);
+            _dAttnLse = _driver.AllocateDevice(_attnLseCap);
+            _dAttnD = _driver.AllocateDevice(_attnDCap);
         }
         if (attnOutBytes > _dqCap)
         {
-            _gpu.FreeDevice(_dDq);
+            _driver.FreeDevice(_dDq);
             _dqCap = attnOutBytes * 2;
-            _dDq = _gpu.AllocateDevice(_dqCap);
+            _dDq = _driver.AllocateDevice(_dqCap);
         }
         if (kvBytes > _dkCap)
         {
-            _gpu.FreeDevice(_dDk);
-            _gpu.FreeDevice(_dDv);
+            _driver.FreeDevice(_dDk);
+            _driver.FreeDevice(_dDv);
             _dkCap = kvBytes * 2;
             _dvCap = _dkCap;
-            _dDk = _gpu.AllocateDevice(_dkCap);
-            _dDv = _gpu.AllocateDevice(_dvCap);
+            _dDk = _driver.AllocateDevice(_dkCap);
+            _dDv = _driver.AllocateDevice(_dvCap);
         }
     }
 }

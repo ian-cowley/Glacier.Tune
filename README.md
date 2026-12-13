@@ -10,7 +10,7 @@
 
 `Glacier.Tune` is a LoRA fine-tuning, Direct Preference Optimization (DPO), and GGUF model-merging library written in pure C# for .NET 10+.
 
-It memory-maps quantized GGUF base models directly onto CPU SIMD or NVIDIA CUDA VRAM without Python, PyTorch, or the CUDA Toolkit, trains low-rank adapters with checkpointed reverse-mode backpropagation, and exports fused standalone GGUF weights or binary adapters.
+It maps quantized GGUF base models onto CPU SIMD, NVIDIA CUDA VRAM, or AMD ROCm/HIP memory without Python or PyTorch. It trains low-rank adapters with checkpointed reverse-mode backpropagation and exports fused GGUF weights or binary adapters.
 
 ## Install
 
@@ -82,22 +82,28 @@ dotnet run -c Release --project samples/Glacier.Tune.Demo -- --merge base.gguf a
 ## Platform & Compatibility
 
 - Targets `.NET 10` (`<IsAotCompatible>true</IsAotCompatible>`, `<TreatWarningsAsErrors>true</TreatWarningsAsErrors>`).
-- Supports CPU SIMD (`AVX-512` / `AVX2` / `AdvSimd`) and bare-metal NVIDIA CUDA driver execution (`nvcuda.dll` / `libcuda.so.1`) for `Q4_K`, `Q6_K`, `Q8_0`, `Q4_0`, and `F32` weights.
+- Supports CPU SIMD (`AVX-512` / `AVX2` / `AdvSimd`), NVIDIA CUDA (`nvcuda.dll` / `libcuda.so.1`), and AMD ROCm/HIP (`amdhip64.dll` / `libamdhip64.so`) for `Q4_K`, `Q6_K`, `Q8_0`, `Q4_0`, and `F32` weights.
+- Select backends explicitly via `device: "cuda"`, `"hip"` (`"rocm"` / `"amd"`), `"cpu"`, or `"auto"` (prefers CUDA, then HIP, then CPU).
+- Embeds multi-arch `tune_bwd.cubin` (`sm_75`–`sm_90`) and `tune_bwd.hsaco` (Wave32 `gfx1150`/`gfx1100`/`gfx1200` and Wave64 `gfx90a`/`gfx942`).
 
 ## Benchmarks
 
-Measured with `dotnet run --project benchmarks/Glacier.Tune.Benchmarks/Glacier.Tune.Benchmarks.csproj -c Release` on an AMD Ryzen AI 9 HX 370 (`.NET 10.0.15`, Windows 11):
+Measured with `dotnet run --project benchmarks/Glacier.Tune.Benchmarks/Glacier.Tune.Benchmarks.csproj -c Release` on Windows 11 (Ryzen AI 9 HX 370, RTX 4060 Laptop `sm_89`, Radeon 890M `gfx1150`) and Fedora 45 ROCm 7.2 (EVO-X1 Radeon 890M `gfx1150`, `.NET 10.0.115`):
 
-| Kernel Benchmark | Scope | Measured Latency |
-| :--- | :--- | ---: |
-| `LoraKernels.ApplyLoraDelta` / `Backward` | `T=512, D=3584, R=16` | **1.434 ms** fwd / **7.957 ms** bwd |
-| `RoPEKernel.ForwardSequence` / `BackwardSequence` | `T=128, Hq=28, Hkv=4, D=128` | **89.0 us** fwd / **88.8 us** bwd |
-| `SwiGluKernel.Forward` / `Backward` | `T=128, Dffn=18944` (`2.42M` elem) | **0.416 ms** fwd / **1.009 ms** bwd |
-| `FusedCrossEntropyLoss.ComputeLossAndGradients` | `T=128, D=3584, V=32000` (`F32`) | **705.042 ms** |
-| `DpoLoss.Compute` | Single pair (`1M` iterations) | **29.65 ns / call** |
-| `DreamQualityFilter.ComputeScore` | Cosine (`D=1024`) + Levenshtein | **0.273 us / call** |
+| Benchmark | Scope / Backend | Measured Latency | Throughput |
+| :--- | :--- | ---: | ---: |
+| `GpuTrainingBenchmarks` (4L, `D=512`, `Q4_K`, `R=16`) | `T=128`, Windows CPU SIMD | **66.53 ms / step** | `1,924 tok/s` |
+| `GpuTrainingBenchmarks` (4L, `D=512`, `Q4_K`, `R=16`) | `T=128`, Windows RTX 4060 CUDA (`sm_89`) | **27.83 ms / step** | `4,599 tok/s` |
+| `GpuTrainingBenchmarks` (4L, `D=512`, `Q4_K`, `R=16`) | `T=128`, Windows Radeon 890M HIP (`gfx1150`) | **42.89 ms / step** | `2,984 tok/s` |
+| `GpuTrainingBenchmarks` (4L, `D=512`, `Q4_K`, `R=16`) | `T=128`, Fedora 45 Radeon 890M HIP (`gfx1150`) | **32.47 ms / step** | `3,943 tok/s` |
+| `LoraKernels.ApplyLoraDelta` / `Backward` | `T=512, D=3584, R=16` (CPU) | **1.561 ms** fwd / **5.450 ms** bwd | — |
+| `RoPEKernel.ForwardSequence` / `BackwardSequence` | `T=128, Hq=28, Hkv=4, D=128` (CPU) | **90.6 us** fwd / **95.0 us** bwd | — |
+| `SwiGluKernel.Forward` / `Backward` | `T=128, Dffn=18944` (`2.42M` elem, CPU) | **0.472 ms** fwd / **1.020 ms** bwd | — |
+| `FusedCrossEntropyLoss.ComputeLossAndGradients` | `T=128, D=3584, V=32000` (`F32`, CPU) | **733.720 ms** | — |
+| `DpoLoss.Compute` | Single pair (`1M` iterations) | **30.16 ns / call** | — |
+| `DreamQualityFilter.ComputeScore` | Cosine (`D=1024`) + Levenshtein | **0.274 us / call** | — |
 
-See [docs/benchmarks.md](docs/benchmarks.md) for all sweep sizes and the 10-step RTX 4060 hardware telemetry run.
+See [docs/benchmarks.md](docs/benchmarks.md) for full `T=128`/`T=256` sweeps, cross-vendor parity metrics, and historical RTX 4060 7B telemetry.
 
 ## Documentation
 

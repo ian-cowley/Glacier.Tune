@@ -28,6 +28,7 @@ public static class Program
             RoPEKernelBenchmarks.RunConsole();
             SwiGluKernelBenchmarks.RunConsole();
             RunDpoAndSleepConsoleBenchmarks();
+            GpuTrainingBenchmarks.RunConsole();
 
             Console.WriteLine("\n[SUCCESS] All microbenchmarks executed successfully.");
         }

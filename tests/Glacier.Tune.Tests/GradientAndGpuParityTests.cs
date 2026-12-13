@@ -6,6 +6,8 @@ using System.IO;
 using System.Text;
 using Glacier.Inference.Gguf;
 using Glacier.Inference.Gpu;
+using Glacier.Inference.Quant;
+using Glacier.Tensor.Compute;
 using Glacier.Tensor.Core;
 using Glacier.Tune.Config;
 using Glacier.Tune.Data;
@@ -14,9 +16,16 @@ using Glacier.Tune.Kernels;
 using Glacier.Tune.Model;
 using Glacier.Tune.Trainer;
 using Xunit;
+using Xunit.Abstractions;
 
 public unsafe class GradientAndGpuParityTests
 {
+    private readonly ITestOutputHelper _output;
+
+    public GradientAndGpuParityTests(ITestOutputHelper output)
+    {
+        _output = output;
+    }
     // =========================================================================
     // 1. Multi-Layer Central Finite-Difference Gradient Oracles (All 7 Projections)
     // =========================================================================
@@ -257,6 +266,379 @@ public unsafe class GradientAndGpuParityTests
                 Assert.True(cosSim > 0.9998, $"GPU/CPU gradient cosine similarity dropped on {quantType} param {p}: cos={cosSim:F6}, maxDiff={maxDiff:E3}");
             }
             Assert.True(maxDiff < 1e-3f, $"GPU/CPU max gradient diff exceeded 1e-3 on {quantType} param {p}: maxDiff={maxDiff:E3}");
+        }
+    }
+
+    [Theory]
+    [Trait("Hardware", "Hip")]
+    [InlineData(GgufType.F32, 64, 128, 64, false)]
+    [InlineData(GgufType.Q8_0, 64, 128, 64, true)]
+    [InlineData(GgufType.Q4_0, 64, 128, 4608, false)]
+    [InlineData(GgufType.Q4_K, 256, 512, 64, true)]
+    public void HipVsCpu_FullForwardLossAndBackward_AchievesMathematicalParity(
+        GgufType quantType,
+        int hiddenDim,
+        int ffnDim,
+        int vocabSize,
+        bool checkpointActivations)
+    {
+        if (!NativeGpuDriver.IsHipSupported)
+        {
+            return;
+        }
+
+        int nHeadsQ = hiddenDim >= 256 ? 4 : 2;
+        int nHeadsKv = hiddenDim >= 256 ? 2 : 1;
+
+        using var fixture = SyntheticGgufFixture.CreateTinyQwenModel(
+            layerCount: 2,
+            hiddenDim: hiddenDim,
+            ffnDim: ffnDim,
+            nHeadsQ: nHeadsQ,
+            nHeadsKv: nHeadsKv,
+            vocabSize: vocabSize,
+            rank: 16,
+            alpha: 32f,
+            weightType: quantType,
+            zeroMeanWeights: true);
+
+        int[] inputTokens = [1, 5, 9, 13, 17, 21];
+        int[] targetTokens = [-100, 9, 13, 17, 21, vocabSize - 3];
+
+        float lossCpu;
+        List<float[]> cpuGrads = [];
+        using (var cpuModel = fixture.CreateLoraModel(new LoraConfig { Rank = 16, Alpha = 32f, Seed = 101 }, device: "cpu"))
+        {
+            Assert.False(cpuModel.IsGpuAccelerated);
+            PopulateDeterministicNonZeroAdapters(cpuModel, seed: 4242, scale: 0.05f);
+            lossCpu = cpuModel.ForwardLossAndBackward(inputTokens, targetTokens, checkpointActivations);
+            foreach (var p in cpuModel.TrainableParameters)
+            {
+                cpuGrads.Add(p.Grad!.AsSpan().ToArray());
+            }
+        }
+
+        float lossHip;
+        List<float[]> hipGrads = [];
+        using (var hipModel = fixture.CreateLoraModel(new LoraConfig { Rank = 16, Alpha = 32f, Seed = 101 }, device: "hip"))
+        {
+            Assert.True(hipModel.IsGpuAccelerated, "Expected GpuLoraEngine to initialize on AMD HIP-capable machine.");
+            Assert.Equal(GpuTarget.Amd, hipModel.Target);
+            Assert.True(Glacier.Tune.Gpu.GpuLoraEngine.Current!.IsHip);
+            PopulateDeterministicNonZeroAdapters(hipModel, seed: 4242, scale: 0.05f);
+            lossHip = hipModel.ForwardLossAndBackward(inputTokens, targetTokens, checkpointActivations);
+            foreach (var p in hipModel.TrainableParameters)
+            {
+                hipGrads.Add(p.Grad!.AsSpan().ToArray());
+            }
+        }
+
+        Assert.True(MathF.Abs(lossCpu - lossHip) < 2e-4f, $"Loss mismatch ({quantType}): CPU={lossCpu}, HIP={lossHip}");
+        AssertTensorListParity(cpuGrads, hipGrads, $"HIP/CPU {quantType}", maxRelErr: 1e-3, minCosSim: 0.9998, out double hipCpuMaxRelErr, out double hipCpuMinCos);
+        _output.WriteLine($"[PARITY HIP vs CPU | {quantType,-4}] lossDiff={MathF.Abs(lossCpu - lossHip):E3} | maxRelErr={hipCpuMaxRelErr:E3} | minCosSim={hipCpuMinCos:F6}");
+    }
+
+    [Theory]
+    [Trait("Hardware", "DualGpuParity")]
+    [InlineData(GgufType.F32, 64, 128, 64, false)]
+    [InlineData(GgufType.Q8_0, 64, 128, 64, true)]
+    [InlineData(GgufType.Q4_0, 64, 128, 4608, false)]
+    [InlineData(GgufType.Q4_K, 256, 512, 64, true)]
+    public void HipVsCuda_FullForwardLossAndBackward_AchievesCrossVendorParity(
+        GgufType quantType,
+        int hiddenDim,
+        int ffnDim,
+        int vocabSize,
+        bool checkpointActivations)
+    {
+        if (!NativeGpuDriver.IsCudaSupported || !NativeGpuDriver.IsHipSupported)
+        {
+            return;
+        }
+
+        int nHeadsQ = hiddenDim >= 256 ? 4 : 2;
+        int nHeadsKv = hiddenDim >= 256 ? 2 : 1;
+
+        using var fixture = SyntheticGgufFixture.CreateTinyQwenModel(
+            layerCount: 2,
+            hiddenDim: hiddenDim,
+            ffnDim: ffnDim,
+            nHeadsQ: nHeadsQ,
+            nHeadsKv: nHeadsKv,
+            vocabSize: vocabSize,
+            rank: 16,
+            alpha: 32f,
+            weightType: quantType,
+            zeroMeanWeights: true);
+
+        int[] inputTokens = [1, 5, 9, 13, 17, 21];
+        int[] targetTokens = [-100, 9, 13, 17, 21, vocabSize - 3];
+
+        float lossCuda;
+        float[] logitsCuda;
+        List<float[]> cudaGrads = [];
+        using (var cudaModel = fixture.CreateLoraModel(new LoraConfig { Rank = 16, Alpha = 32f, Seed = 101 }, device: "cuda"))
+        {
+            Assert.Equal(GpuTarget.Nvidia, cudaModel.Target);
+            Assert.False(Glacier.Tune.Gpu.GpuLoraEngine.Current!.IsHip);
+            PopulateDeterministicNonZeroAdapters(cudaModel, seed: 4242, scale: 0.05f);
+            using (var logitsT = cudaModel.ForwardLogits(inputTokens))
+            {
+                logitsCuda = logitsT.AsSpan().ToArray();
+            }
+            lossCuda = cudaModel.ForwardLossAndBackward(inputTokens, targetTokens, checkpointActivations);
+            foreach (var p in cudaModel.TrainableParameters)
+            {
+                cudaGrads.Add(p.Grad!.AsSpan().ToArray());
+            }
+        }
+
+        float lossHip;
+        float[] logitsHip;
+        List<float[]> hipGrads = [];
+        using (var hipModel = fixture.CreateLoraModel(new LoraConfig { Rank = 16, Alpha = 32f, Seed = 101 }, device: "hip"))
+        {
+            Assert.Equal(GpuTarget.Amd, hipModel.Target);
+            Assert.True(Glacier.Tune.Gpu.GpuLoraEngine.Current!.IsHip);
+            PopulateDeterministicNonZeroAdapters(hipModel, seed: 4242, scale: 0.05f);
+            using (var logitsT = hipModel.ForwardLogits(inputTokens))
+            {
+                logitsHip = logitsT.AsSpan().ToArray();
+            }
+            lossHip = hipModel.ForwardLossAndBackward(inputTokens, targetTokens, checkpointActivations);
+            foreach (var p in hipModel.TrainableParameters)
+            {
+                hipGrads.Add(p.Grad!.AsSpan().ToArray());
+            }
+        }
+
+        Assert.True(MathF.Abs(lossCuda - lossHip) < 1e-4f, $"Loss mismatch ({quantType}): CUDA={lossCuda}, HIP={lossHip}");
+        AssertVectorParity(logitsCuda, logitsHip, $"HIP/CUDA Logits {quantType}", maxRelErr: 1e-3, minCosSim: 0.9998, out double logitsRelErr, out double logitsCos);
+        AssertTensorListParity(cudaGrads, hipGrads, $"HIP/CUDA {quantType}", maxRelErr: 1e-3, minCosSim: 0.9998, out double gradsMaxRelErr, out double gradsMinCos);
+        _output.WriteLine($"[PARITY HIP vs CUDA | {quantType,-4}] lossDiff={MathF.Abs(lossCuda - lossHip):E3} | logitsRelErr={logitsRelErr:E3} logitsCos={logitsCos:F6} | gradsMaxRelErr={gradsMaxRelErr:E3} gradsMinCos={gradsMinCos:F6}");
+    }
+
+    [Fact]
+    [Trait("Hardware", "Hip")]
+    public void HipVsCpuAndCuda_CoreKernels_Gemm_RmsNorm_CrossEntropy_LoraGrads_AchieveParity()
+    {
+        if (!NativeGpuDriver.IsHipSupported)
+        {
+            return;
+        }
+
+        const int hiddenDim = 64;
+        const int ffnDim = 128;
+        const int vocabSize = 4608;
+        const int seqLen = 6;
+        const int rank = 8;
+
+        using var fixture = SyntheticGgufFixture.CreateTinyQwenModel(
+            layerCount: 1,
+            hiddenDim: hiddenDim,
+            ffnDim: ffnDim,
+            nHeadsQ: 2,
+            nHeadsKv: 1,
+            vocabSize: vocabSize,
+            rank: rank,
+            alpha: 16f,
+            weightType: GgufType.Q4_0,
+            zeroMeanWeights: true);
+
+        using var cpuModel = fixture.CreateLoraModel(new LoraConfig { Rank = rank, Alpha = 16f, Seed = 303 }, device: "cpu");
+        using var hipModel = fixture.CreateLoraModel(new LoraConfig { Rank = rank, Alpha = 16f, Seed = 303 }, device: "hip");
+        var hipEngine = Glacier.Tune.Gpu.GpuLoraEngine.Current!;
+        Assert.True(hipEngine.IsHip);
+
+        var rng = new Random(777);
+        using var xHost = new Tensor<float>(seqLen, hiddenDim);
+        using var dyHost = new Tensor<float>(seqLen, hiddenDim);
+        for (int i = 0; i < xHost.ElementCount; i++) xHost.AsSpan()[i] = (float)(rng.NextDouble() * 2.0 - 1.0) * 0.5f;
+        for (int i = 0; i < dyHost.ElementCount; i++) dyHost.AsSpan()[i] = (float)(rng.NextDouble() * 2.0 - 1.0) * 0.25f;
+
+        // 1. RMSNorm Forward + Backward parity vs CPU
+        using var wNorm = Tensor<float>.FromSpan(new ReadOnlySpan<float>(cpuModel.Weights.OutNormWeight, hiddenDim), [hiddenDim]);
+        using var cpuNormOut = new Tensor<float>(seqLen, hiddenDim);
+        using var cpuNormDx = new Tensor<float>(seqLen, hiddenDim);
+        ElementwiseKernels.RMSNorm(xHost, wNorm, cpuNormOut, cpuModel.Weights.RmsNormEps);
+        ElementwiseKernels.RMSNormBackward(dyHost, xHost, wNorm, cpuNormDx, null, cpuModel.Weights.RmsNormEps);
+
+        using var dX = hipEngine.AllocateResident(seqLen, hiddenDim);
+        using var dDy = hipEngine.AllocateResident(seqLen, hiddenDim);
+        using var dNormOut = hipEngine.AllocateResident(seqLen, hiddenDim);
+        using var dNormDx = hipEngine.AllocateResident(seqLen, hiddenDim);
+        hipEngine.CopyHostToResident(xHost.DataPointer, dX);
+        hipEngine.CopyHostToResident(dyHost.DataPointer, dDy);
+        hipEngine.LaunchRmsNormBatch(dX.DevicePointer, hipEngine.OutNormWeight, dNormOut.DevicePointer, seqLen, hiddenDim, cpuModel.Weights.RmsNormEps);
+        hipEngine.LaunchRmsNormBwd(dDy.DevicePointer, dX.DevicePointer, hipEngine.OutNormWeight, dNormDx.DevicePointer, seqLen, hiddenDim, cpuModel.Weights.RmsNormEps);
+
+        using var hipNormOut = new Tensor<float>(seqLen, hiddenDim);
+        using var hipNormDx = new Tensor<float>(seqLen, hiddenDim);
+        hipEngine.CopyResidentToHost(dNormOut, hipNormOut.DataPointer);
+        hipEngine.CopyResidentToHost(dNormDx, hipNormDx.DataPointer);
+        AssertVectorParity(cpuNormOut.AsSpan().ToArray(), hipNormOut.AsSpan().ToArray(), "HIP/CPU RMSNorm Fwd", 1e-3, 0.9995, out double rmsFwdErr, out double rmsFwdCos);
+        AssertVectorParity(cpuNormDx.AsSpan().ToArray(), hipNormDx.AsSpan().ToArray(), "HIP/CPU RMSNorm Bwd", 1e-3, 0.9995, out double rmsBwdErr, out double rmsBwdCos);
+        _output.WriteLine($"[KERNEL HIP vs CPU | RMSNorm] fwdRelErr={rmsFwdErr:E3} cos={rmsFwdCos:F6} | bwdRelErr={rmsBwdErr:E3} cos={rmsBwdCos:F6}");
+
+        // 2. Multi-tile Cross-Entropy Forward + Backward parity vs CPU
+        int[] targetTokens = [-100, 17, 1024, 4097, 2500, -100];
+        using var cpuCeDx = new Tensor<float>(seqLen, hiddenDim);
+        float cpuCeLoss = FusedCrossEntropyLoss.ComputeLossAndGradients(
+            cpuNormOut.DataPointer, targetTokens, targetTokens,
+            cpuModel.Weights.OutType, cpuModel.Weights.OutWeight,
+            cpuCeDx.DataPointer, seqLen, hiddenDim, vocabSize);
+
+        using var dCeDx = hipEngine.AllocateResident(seqLen, hiddenDim);
+        float hipCeLoss = hipEngine.ComputeTiledLmHeadLossAndGradientsResident(
+            hipModel.Weights.OutType, dNormOut, dCeDx, targetTokens,
+            hiddenDim, vocabSize, seqLen, 4096, lossScale: 1.0f);
+        using var hipCeDx = new Tensor<float>(seqLen, hiddenDim);
+        hipEngine.CopyResidentToHost(dCeDx, hipCeDx.DataPointer);
+        Assert.True(MathF.Abs(cpuCeLoss - hipCeLoss) < 1e-4f, $"HIP/CPU CE loss mismatch: CPU={cpuCeLoss}, HIP={hipCeLoss}");
+        AssertVectorParity(cpuCeDx.AsSpan().ToArray(), hipCeDx.AsSpan().ToArray(), "HIP/CPU CrossEntropy dX", 1e-3, 0.9995, out double ceErr, out double ceCos);
+        _output.WriteLine($"[KERNEL HIP vs CPU | CrossEntropy] lossDiff={MathF.Abs(cpuCeLoss - hipCeLoss):E3} | dXRelErr={ceErr:E3} cos={ceCos:F6}");
+
+        // 3. LoRA Forward + Backward gradient parity vs CPU
+        var cpuAdapter = cpuModel.Blocks[0].QProj;
+        var hipAdapter = hipModel.Blocks[0].QProj;
+        for (int i = 0; i < cpuAdapter.AdapterA.ElementCount; i++)
+        {
+            float v = (float)(rng.NextDouble() * 2.0 - 1.0) * 0.1f;
+            cpuAdapter.AdapterA.AsSpan()[i] = v;
+            hipAdapter.AdapterA.AsSpan()[i] = v;
+        }
+        for (int i = 0; i < cpuAdapter.AdapterB.ElementCount; i++)
+        {
+            float v = (float)(rng.NextDouble() * 2.0 - 1.0) * 0.1f;
+            cpuAdapter.AdapterB.AsSpan()[i] = v;
+            hipAdapter.AdapterB.AsSpan()[i] = v;
+        }
+
+        using var cpuLoraY = Tensor<float>.Zeros(seqLen, hiddenDim);
+        using var cpuLoraDx = Tensor<float>.Zeros(seqLen, hiddenDim);
+        LoraKernels.ApplyLoraDelta(xHost.DataPointer, cpuAdapter.AdapterA.DataPointer, cpuAdapter.AdapterB.DataPointer,
+            cpuLoraY.DataPointer, seqLen, hiddenDim, hiddenDim, rank, cpuAdapter.Scaling);
+        LoraKernels.Backward(xHost.DataPointer, dyHost.DataPointer, cpuAdapter.AdapterA.DataPointer, cpuAdapter.AdapterB.DataPointer,
+            cpuAdapter.AdapterA.Grad!.DataPointer, cpuAdapter.AdapterB.Grad!.DataPointer, cpuLoraDx.DataPointer,
+            seqLen, hiddenDim, hiddenDim, rank, cpuAdapter.Scaling);
+
+        using var dLoraY = hipEngine.AllocateResident(seqLen, hiddenDim);
+        using var dLoraDx = hipEngine.AllocateResident(seqLen, hiddenDim);
+        hipEngine.ZeroResident(dLoraY);
+        hipEngine.ZeroResident(dLoraDx);
+        hipEngine.BeginResidentStep([hipAdapter]);
+        hipEngine.LaunchLoraForward(hipAdapter, dX.DevicePointer, dLoraY.DevicePointer, seqLen);
+        hipEngine.LaunchLoraBackward(hipAdapter, dX.DevicePointer, dDy.DevicePointer, dLoraDx.DevicePointer, seqLen);
+        hipEngine.EndResidentStep([hipAdapter]);
+
+        using var hipLoraY = new Tensor<float>(seqLen, hiddenDim);
+        using var hipLoraDx = new Tensor<float>(seqLen, hiddenDim);
+        hipEngine.CopyResidentToHost(dLoraY, hipLoraY.DataPointer);
+        hipEngine.CopyResidentToHost(dLoraDx, hipLoraDx.DataPointer);
+
+        AssertVectorParity(cpuLoraY.AsSpan().ToArray(), hipLoraY.AsSpan().ToArray(), "HIP/CPU LoRA Fwd", 1e-3, 0.9995, out double loraFwdErr, out double loraFwdCos);
+        AssertVectorParity(cpuLoraDx.AsSpan().ToArray(), hipLoraDx.AsSpan().ToArray(), "HIP/CPU LoRA dX", 1e-3, 0.9995, out double loraDxErr, out double loraDxCos);
+        AssertVectorParity(cpuAdapter.AdapterA.Grad.AsSpan().ToArray(), hipAdapter.AdapterA.Grad!.AsSpan().ToArray(), "HIP/CPU LoRA gradA", 1e-3, 0.9995, out double loraGaErr, out double loraGaCos);
+        AssertVectorParity(cpuAdapter.AdapterB.Grad.AsSpan().ToArray(), hipAdapter.AdapterB.Grad!.AsSpan().ToArray(), "HIP/CPU LoRA gradB", 1e-3, 0.9995, out double loraGbErr, out double loraGbCos);
+        _output.WriteLine($"[KERNEL HIP vs CPU | LoRA] fwdErr={loraFwdErr:E3} cos={loraFwdCos:F6} | dxErr={loraDxErr:E3} cos={loraDxCos:F6} | gAErr={loraGaErr:E3} cos={loraGaCos:F6} | gBErr={loraGbErr:E3} cos={loraGbCos:F6}");
+
+        // 4. Q4_0 Forward + Backward GEMM parity vs CPU (and CUDA if present)
+        using var cpuGemmOut = new Tensor<float>(seqLen, hiddenDim);
+        using var cpuGemmDx = Tensor<float>.Zeros(seqLen, hiddenDim);
+        QuantKernels.MatMulBatch(cpuModel.Weights.Layers[0].QType, cpuModel.Weights.Layers[0].QWeight, xHost.DataPointer, cpuGemmOut.DataPointer, hiddenDim, hiddenDim, seqLen);
+        LoraKernels.AccumulateBaseBackward(cpuModel.Weights.Layers[0].QType, cpuModel.Weights.Layers[0].QWeight, dyHost.DataPointer, cpuGemmDx.DataPointer, seqLen, hiddenDim, hiddenDim);
+
+        using var dGemmOut = hipEngine.AllocateResident(seqLen, hiddenDim);
+        using var dGemmDx = hipEngine.AllocateResident(seqLen, hiddenDim);
+        hipEngine.ZeroResident(dGemmDx);
+        hipEngine.LaunchGemmBatch(hipModel.Weights.Layers[0].QType, dGemmOut.DevicePointer, dX.DevicePointer, hipEngine.GetQ(0), hiddenDim, hiddenDim, seqLen);
+        hipEngine.LaunchGemmBwd(hipModel.Weights.Layers[0].QType, dGemmDx.DevicePointer, dDy.DevicePointer, hipEngine.GetQ(0), hiddenDim, hiddenDim, seqLen);
+
+        using var hipGemmOut = new Tensor<float>(seqLen, hiddenDim);
+        using var hipGemmDx = new Tensor<float>(seqLen, hiddenDim);
+        hipEngine.CopyResidentToHost(dGemmOut, hipGemmOut.DataPointer);
+        hipEngine.CopyResidentToHost(dGemmDx, hipGemmDx.DataPointer);
+        AssertVectorParity(cpuGemmOut.AsSpan().ToArray(), hipGemmOut.AsSpan().ToArray(), "HIP/CPU Q4_0 GEMM Fwd", 1e-3, 0.9995, out double q40CpuFwdErr, out double q40CpuFwdCos);
+        AssertVectorParity(cpuGemmDx.AsSpan().ToArray(), hipGemmDx.AsSpan().ToArray(), "HIP/CPU Q4_0 GEMM Bwd", 1e-3, 0.9995, out double q40CpuBwdErr, out double q40CpuBwdCos);
+        _output.WriteLine($"[KERNEL HIP vs CPU | Q4_0 GEMM] fwdErr={q40CpuFwdErr:E3} cos={q40CpuFwdCos:F6} | bwdErr={q40CpuBwdErr:E3} cos={q40CpuBwdCos:F6}");
+
+        if (NativeGpuDriver.IsCudaSupported)
+        {
+            using var cudaModel = fixture.CreateLoraModel(new LoraConfig { Rank = rank, Alpha = 16f, Seed = 303 }, device: "cuda");
+            var cudaEngine = Glacier.Tune.Gpu.GpuLoraEngine.Current!;
+            Assert.False(cudaEngine.IsHip);
+
+            using var cdX = cudaEngine.AllocateResident(seqLen, hiddenDim);
+            using var cdDy = cudaEngine.AllocateResident(seqLen, hiddenDim);
+            using var cdGemmOut = cudaEngine.AllocateResident(seqLen, hiddenDim);
+            using var cdGemmDx = cudaEngine.AllocateResident(seqLen, hiddenDim);
+            cudaEngine.CopyHostToResident(xHost.DataPointer, cdX);
+            cudaEngine.CopyHostToResident(dyHost.DataPointer, cdDy);
+            cudaEngine.ZeroResident(cdGemmDx);
+            cudaEngine.LaunchGemmBatch(cudaModel.Weights.Layers[0].QType, cdGemmOut.DevicePointer, cdX.DevicePointer, cudaEngine.GetQ(0), hiddenDim, hiddenDim, seqLen);
+            cudaEngine.LaunchGemmBwd(cudaModel.Weights.Layers[0].QType, cdGemmDx.DevicePointer, cdDy.DevicePointer, cudaEngine.GetQ(0), hiddenDim, hiddenDim, seqLen);
+
+            using var cudaGemmOut = new Tensor<float>(seqLen, hiddenDim);
+            using var cudaGemmDx = new Tensor<float>(seqLen, hiddenDim);
+            cudaEngine.CopyResidentToHost(cdGemmOut, cudaGemmOut.DataPointer);
+            cudaEngine.CopyResidentToHost(cdGemmDx, cudaGemmDx.DataPointer);
+            AssertVectorParity(cudaGemmOut.AsSpan().ToArray(), hipGemmOut.AsSpan().ToArray(), "HIP/CUDA Q4_0 GEMM Fwd", 1e-3, 0.9995, out double q40CudaFwdErr, out double q40CudaFwdCos);
+            AssertVectorParity(cudaGemmDx.AsSpan().ToArray(), hipGemmDx.AsSpan().ToArray(), "HIP/CUDA Q4_0 GEMM Bwd", 1e-3, 0.9995, out double q40CudaBwdErr, out double q40CudaBwdCos);
+            _output.WriteLine($"[KERNEL HIP vs CUDA | Q4_0 GEMM] fwdErr={q40CudaFwdErr:E3} cos={q40CudaFwdCos:F6} | bwdErr={q40CudaBwdErr:E3} cos={q40CudaBwdCos:F6}");
+        }
+    }
+
+    private static void AssertTensorListParity(
+        List<float[]> expected,
+        List<float[]> actual,
+        string label,
+        double maxRelErr,
+        double minCosSim,
+        out double maxObservedRelErr,
+        out double minObservedCosSim)
+    {
+        Assert.Equal(expected.Count, actual.Count);
+        maxObservedRelErr = 0.0;
+        minObservedCosSim = 1.0;
+        for (int p = 0; p < expected.Count; p++)
+        {
+            AssertVectorParity(expected[p], actual[p], $"{label} param {p}", maxRelErr, minCosSim, out double relErr, out double cosSim);
+            if (relErr > maxObservedRelErr) maxObservedRelErr = relErr;
+            if (cosSim < minObservedCosSim) minObservedCosSim = cosSim;
+        }
+    }
+
+    private static void AssertVectorParity(
+        float[] expected,
+        float[] actual,
+        string label,
+        double maxRelErr,
+        double minCosSim,
+        out double relErr,
+        out double cosSim)
+    {
+        Assert.Equal(expected.Length, actual.Length);
+        double dot = 0, normE = 0, normA = 0, diffSq = 0;
+        float maxDiff = 0f;
+
+        for (int i = 0; i < expected.Length; i++)
+        {
+            float diff = MathF.Abs(expected[i] - actual[i]);
+            if (diff > maxDiff) maxDiff = diff;
+            diffSq += (double)diff * diff;
+            dot += (double)expected[i] * actual[i];
+            normE += (double)expected[i] * expected[i];
+            normA += (double)actual[i] * actual[i];
+        }
+
+        relErr = normE > 1e-12 ? Math.Sqrt(diffSq) / Math.Sqrt(normE) : Math.Sqrt(diffSq);
+        Assert.True(relErr < maxRelErr, $"{label} relErr={relErr:E3} exceeded {maxRelErr:E3} (maxDiff={maxDiff:E3})");
+
+        cosSim = 1.0;
+        if (normE > 1e-10 && normA > 1e-10)
+        {
+            cosSim = dot / (Math.Sqrt(normE) * Math.Sqrt(normA));
+            Assert.True(cosSim > minCosSim, $"{label} cosSim={cosSim:F6} below {minCosSim:F6} (relErr={relErr:E3})");
         }
     }
 

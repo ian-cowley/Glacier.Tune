@@ -57,9 +57,11 @@ public sealed unsafe class M36HardeningTests
         using var tensorCore = new LoraAdapter(32, 16, rank: 4, alpha: 8f, target: GpuTarget.NvidiaTensorCore);
         Assert.Equal(GpuTarget.NvidiaTensorCore, tensorCore.Target);
 
+        using var amd = new LoraAdapter(32, 16, rank: 4, alpha: 8f, target: GpuTarget.Amd);
+        Assert.Equal(GpuTarget.Amd, amd.Target);
+
         Assert.Throws<NotSupportedException>(() => new LoraAdapter(32, 16, target: GpuTarget.Direct3D12));
         Assert.Throws<NotSupportedException>(() => new LoraAdapter(32, 16, target: GpuTarget.Vulkan));
-        Assert.Throws<NotSupportedException>(() => new LoraAdapter(32, 16, target: GpuTarget.Amd));
         Assert.Throws<NotSupportedException>(() => new LoraAdapter(32, 16, target: GpuTarget.DualGpu));
     }
 
@@ -650,6 +652,90 @@ public sealed unsafe class M36HardeningTests
 
         Assert.True(MathF.Abs(lossCpu - lossGpu) < 1e-4f, $"Loss parity mismatch: CPU={lossCpu}, GPU={lossGpu}");
         AssertArrayClose(cpuGrad, gpuGrad, 1e-3f);
+    }
+
+    [Fact]
+    [Trait("Hardware", "Hip")]
+    public void GpuLoraEngine_Hip_FlashAttention2_SupportsArbitrarySeqLen_AndLossScaleResidentParity()
+    {
+        if (!NativeGpuDriver.IsHipSupported) return;
+
+        using var fixture = SyntheticGgufFixture.CreateTinyQwenModel(
+            layerCount: 2, hiddenDim: 64, ffnDim: 128, nHeadsQ: 2, nHeadsKv: 1, vocabSize: 32, rank: 8, alpha: 16f, weightType: GgufType.F32, zeroMeanWeights: true);
+
+        int[] inputTokens = [1, 4, 9, 14, 19];
+        int[] targetTokens = [-100, 9, 14, 19, 3];
+        const float lossScale = 0.35f;
+
+        float[] cpuGrad;
+        float lossCpu;
+        using (var cpuModel = fixture.CreateLoraModel(new LoraConfig { Rank = 8, Alpha = 16f, Seed = 55 }, device: "cpu"))
+        {
+            foreach (var p in cpuModel.Blocks[0].OProj.TrainableParameters)
+                for (int i = 0; i < p.ElementCount; i++) p.AsSpan()[i] += 0.03f;
+            lossCpu = cpuModel.ForwardLossAndBackward(inputTokens, targetTokens, checkpointActivations: false, lossScale: lossScale);
+            cpuGrad = cpuModel.Blocks[0].QProj.AdapterB.Grad!.AsSpan().ToArray();
+        }
+
+        float[] hipGrad;
+        float lossHip;
+        using (var hipModel = fixture.CreateLoraModel(new LoraConfig { Rank = 8, Alpha = 16f, Seed = 55 }, device: "hip"))
+        {
+            Assert.True(hipModel.IsGpuAccelerated);
+            Assert.Equal(GpuTarget.Amd, hipModel.Target);
+            Assert.True(GpuLoraEngine.Current!.IsHip);
+            Assert.True(GpuLoraEngine.Current.SupportsAttention(20_000, 64));
+
+            foreach (var p in hipModel.Blocks[0].OProj.TrainableParameters)
+                for (int i = 0; i < p.ElementCount; i++) p.AsSpan()[i] += 0.03f;
+            lossHip = hipModel.ForwardLossAndBackward(inputTokens, targetTokens, checkpointActivations: false, lossScale: lossScale);
+            hipGrad = hipModel.Blocks[0].QProj.AdapterB.Grad!.AsSpan().ToArray();
+        }
+
+        Assert.True(MathF.Abs(lossCpu - lossHip) < 1e-4f, $"HIP Loss parity mismatch: CPU={lossCpu}, HIP={lossHip}");
+        AssertArrayClose(cpuGrad, hipGrad, 1e-3f);
+    }
+
+    [Fact]
+    [Trait("Hardware", "Gpu")]
+    public void GgufLoraModel_ExplicitBackendSwitch_SelectsCudaOrHipIndependently()
+    {
+        using var fixture = SyntheticGgufFixture.CreateTinyQwenModel(
+            layerCount: 1, hiddenDim: 64, ffnDim: 128, nHeadsQ: 2, nHeadsKv: 1, vocabSize: 32, rank: 4, alpha: 8f, weightType: GgufType.F32);
+
+        if (NativeGpuDriver.IsCudaSupported)
+        {
+            using var cudaModel = fixture.CreateLoraModel(device: "cuda");
+            Assert.True(cudaModel.IsGpuAccelerated);
+            Assert.Equal(GpuTarget.Nvidia, cudaModel.Target);
+            Assert.False(GpuLoraEngine.Current!.IsHip);
+        }
+
+        if (NativeGpuDriver.IsHipSupported)
+        {
+            using var hipModel = fixture.CreateLoraModel(device: "hip");
+            Assert.True(hipModel.IsGpuAccelerated);
+            Assert.Equal(GpuTarget.Amd, hipModel.Target);
+            Assert.True(GpuLoraEngine.Current!.IsHip);
+
+            using var rocmModel = fixture.CreateLoraModel(device: "rocm");
+            Assert.Equal(GpuTarget.Amd, rocmModel.Target);
+            Assert.True(GpuLoraEngine.Current!.IsHip);
+        }
+
+        using var autoModel = fixture.CreateLoraModel(device: "auto");
+        if (NativeGpuDriver.IsCudaSupported)
+        {
+            Assert.Equal(GpuTarget.Nvidia, autoModel.Target);
+        }
+        else if (NativeGpuDriver.IsHipSupported)
+        {
+            Assert.Equal(GpuTarget.Amd, autoModel.Target);
+        }
+        else
+        {
+            Assert.Equal(GpuTarget.Cpu, autoModel.Target);
+        }
     }
 
     // =========================================================================

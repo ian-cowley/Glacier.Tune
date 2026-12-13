@@ -7,20 +7,34 @@ using System.IO;
 using Glacier.Inference.Gguf;
 using Glacier.Inference.Gpu;
 using Glacier.Inference.Model;
+using Glacier.Tensor.Compute;
 using Glacier.Tune.Diagnostics;
 using Glacier.Tune.Model;
 
 /// <summary>
+/// Explicit GPU execution backend selector for <see cref="GpuLoraEngine"/>.
+/// </summary>
+public enum GpuLoraBackend
+{
+    /// <summary>Automatically selects NVIDIA CUDA if available, otherwise AMD ROCm/HIP.</summary>
+    Auto = 0,
+    /// <summary>Forces NVIDIA CUDA (<c>nvcuda.dll</c> / <c>libcuda.so.1</c>).</summary>
+    Cuda = 1,
+    /// <summary>Forces AMD ROCm/HIP (<c>amdhip64.dll</c> / <c>libamdhip64.so</c>).</summary>
+    Hip = 2
+}
+
+/// <summary>
 /// High-performance GPU VRAM accelerator for Glacier.Tune.
-/// Uploads frozen base GGUF model weights to NVIDIA VRAM once at startup,
-/// and executes batched sequence forward and backward GEMMs directly on CUDA cores.
+/// Uploads frozen base GGUF model weights to GPU VRAM once at startup,
+/// and executes batched sequence forward and backward GEMMs directly on NVIDIA CUDA or AMD ROCm/HIP devices.
 /// </summary>
 public sealed unsafe partial class GpuLoraEngine : IDisposable
 {
     private static GpuLoraEngine? s_current;
     public static GpuLoraEngine? Current => s_current;
 
-    private readonly GpuContext _gpu;
+    private readonly NativeGpuDriver _driver;
     private readonly ModelWeights _weights;
     private readonly IntPtr _module;
     private readonly IntPtr _bwdModule;
@@ -148,14 +162,31 @@ public sealed unsafe partial class GpuLoraEngine : IDisposable
 
     private bool _disposed;
 
-    public GpuContext Gpu => _gpu;
+    public bool IsHip => _driver.IsHip;
+    public string DeviceName => _driver.DeviceName;
+    public string ArchString => _driver.ArchString;
+    public int WarpSize => _driver.WarpSize;
+    public GpuTarget BackendTarget => _driver.IsHip ? GpuTarget.Amd : GpuTarget.Nvidia;
+    public GpuContext Gpu => _driver.CudaContext ?? throw new InvalidOperationException("Current GpuLoraEngine is executing on AMD HIP, not NVIDIA CUDA.");
+    internal NativeGpuDriver Driver => _driver;
     public IntPtr LmHeadWeight => _dLmHeadWeight;
     public IntPtr OutNormWeight => _dOutNormWeight;
+
+    public (ulong FreeBytes, ulong TotalBytes) GetMemoryInfo()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        return _driver.GetMemoryInfo();
+    }
 
     public bool SupportsAttention(int seqLen, int headDim) =>
         seqLen > 0 && headDim is > 0 and <= 1024;
 
     public GpuLoraEngine(ModelWeights weights, int deviceOrdinal = 0)
+        : this(weights, GpuLoraBackend.Auto, deviceOrdinal)
+    {
+    }
+
+    public GpuLoraEngine(ModelWeights weights, GpuLoraBackend backend, int deviceOrdinal = 0)
     {
         _weights = weights;
         int blockCount = weights.BlockCount;
@@ -173,101 +204,113 @@ public sealed unsafe partial class GpuLoraEngine : IDisposable
         _dAttnNormLayers = new IntPtr[blockCount];
         _dFfnNormLayers = new IntPtr[blockCount];
 
-        _gpu = new GpuContext(deviceOrdinal);
+        _driver = backend switch
+        {
+            GpuLoraBackend.Cuda => NativeGpuDriver.CreateCuda(deviceOrdinal),
+            GpuLoraBackend.Hip => NativeGpuDriver.CreateHip(deviceOrdinal),
+            GpuLoraBackend.Auto => NativeGpuDriver.IsCudaSupported
+                ? NativeGpuDriver.CreateCuda(deviceOrdinal)
+                : (NativeGpuDriver.IsHipSupported
+                    ? NativeGpuDriver.CreateHip(deviceOrdinal)
+                    : throw new PlatformNotSupportedException("Neither NVIDIA CUDA nor AMD ROCm/HIP GPU driver is available.")),
+            _ => throw new ArgumentOutOfRangeException(nameof(backend), backend, "Unknown GPU backend.")
+        };
 
         try
         {
-            // 1. Load primary CUDA fatbinary kernel module
-            byte[] cubin = KernelCompiler.GetOrCompileKernels(_gpu.ArchString);
-            CuDriver.Check(CuDriver.ModuleLoadData(out _module, cubin), $"ModuleLoadData({_gpu.ArchString})");
+            // 1. Load primary forward/ops GPU module (CUDA cubin or AMD HIP hsaco)
+            byte[] fwdBinary = _driver.IsHip
+                ? KernelCompiler.GetHipKernels(_driver.ArchString)
+                : KernelCompiler.GetOrCompileKernels(_driver.ArchString);
+            _driver.Check(_driver.ModuleLoadData(out _module, fwdBinary), $"ModuleLoadData({_driver.ArchString})");
 
-            // 2. Load Glacier.Tune backward/extended GEMM CUDA fatbinary module
-            byte[] bwdCubin = LoadTuneBackwardCubin();
-            CuDriver.Check(CuDriver.ModuleLoadData(out _bwdModule, bwdCubin), $"ModuleLoadData(tune_bwd:{_gpu.ArchString})");
+            // 2. Load Glacier.Tune backward/extended GEMM module (tune_bwd.cubin or tune_bwd.hsaco)
+            byte[] bwdBinary = LoadTuneBackwardModule(_driver.IsHip);
+            _driver.Check(_driver.ModuleLoadData(out _bwdModule, bwdBinary), $"ModuleLoadData(tune_bwd:{_driver.ArchString})");
 
             // 3. Retrieve kernel function handles
-            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemmQ4KBatch, _module, "gemm_q4_k_batch"), "ModuleGetFunction(gemm_q4_k_batch)");
-            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemmQ6KBatch, _module, "gemm_q6_k_batch"), "ModuleGetFunction(gemm_q6_k_batch)");
-            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemmQ8_0Batch, _module, "gemm_q8_0_batch"), "ModuleGetFunction(gemm_q8_0_batch)");
-            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemmSwigluBatch, _module, "gemm_q4_k_swiglu_batch"), "ModuleGetFunction(gemm_q4_k_swiglu_batch)");
-            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnRmsNormBatch, _module, "rms_norm_batch"), "ModuleGetFunction(rms_norm_batch)");
-            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnSwiglu, _module, "swiglu_kernel"), "ModuleGetFunction(swiglu_kernel)");
-            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnSwigluBwd, _module, "swiglu_bwd_kernel"), "ModuleGetFunction(swiglu_bwd_kernel)");
-            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnVecAdd, _module, "vec_add_kernel"), "ModuleGetFunction(vec_add_kernel)");
-            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnRopeBatch, _module, "rope_batch"), "ModuleGetFunction(rope_batch)");
+            _driver.Check(_driver.ModuleGetFunction(out _fnGemmQ4KBatch, _module, "gemm_q4_k_batch"), "ModuleGetFunction(gemm_q4_k_batch)");
+            _driver.Check(_driver.ModuleGetFunction(out _fnGemmQ6KBatch, _module, "gemm_q6_k_batch"), "ModuleGetFunction(gemm_q6_k_batch)");
+            _driver.Check(_driver.ModuleGetFunction(out _fnGemmQ8_0Batch, _module, "gemm_q8_0_batch"), "ModuleGetFunction(gemm_q8_0_batch)");
+            _driver.Check(_driver.ModuleGetFunction(out _fnGemmSwigluBatch, _module, "gemm_q4_k_swiglu_batch"), "ModuleGetFunction(gemm_q4_k_swiglu_batch)");
+            _driver.Check(_driver.ModuleGetFunction(out _fnRmsNormBatch, _module, "rms_norm_batch"), "ModuleGetFunction(rms_norm_batch)");
+            _driver.Check(_driver.ModuleGetFunction(out _fnSwiglu, _module, "swiglu_kernel"), "ModuleGetFunction(swiglu_kernel)");
+            _driver.Check(_driver.ModuleGetFunction(out _fnSwigluBwd, _module, "swiglu_bwd_kernel"), "ModuleGetFunction(swiglu_bwd_kernel)");
+            _driver.Check(_driver.ModuleGetFunction(out _fnVecAdd, _module, "vec_add_kernel"), "ModuleGetFunction(vec_add_kernel)");
+            _driver.Check(_driver.ModuleGetFunction(out _fnRopeBatch, _module, "rope_batch"), "ModuleGetFunction(rope_batch)");
 
-            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnAttnTrainFwd, _bwdModule, "tune_attn_causal_gqa_fwd"), "ModuleGetFunction(tune_attn_causal_gqa_fwd)");
-            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnAttnBwdPreprocessD, _bwdModule, "tune_attn_bwd_preprocess_d"), "ModuleGetFunction(tune_attn_bwd_preprocess_d)");
-            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnAttnTrainBwdDq, _bwdModule, "tune_attn_causal_gqa_bwd_dq"), "ModuleGetFunction(tune_attn_causal_gqa_bwd_dq)");
-            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnAttnTrainBwdDkDv, _bwdModule, "tune_attn_causal_gqa_bwd_dk_dv"), "ModuleGetFunction(tune_attn_causal_gqa_bwd_dk_dv)");
-            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemmF32Batch, _bwdModule, "gemm_f32_batch"), "ModuleGetFunction(gemm_f32_batch)");
-            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemmQ4_0Batch, _bwdModule, "gemm_q4_0_batch"), "ModuleGetFunction(gemm_q4_0_batch)");
-            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemmQ4KBwd, _bwdModule, "gemm_q4_k_bwd"), "ModuleGetFunction(gemm_q4_k_bwd)");
-            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemmQ6KBwd, _bwdModule, "gemm_q6_k_bwd"), "ModuleGetFunction(gemm_q6_k_bwd)");
-            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemmQ8_0Bwd, _bwdModule, "gemm_q8_0_bwd"), "ModuleGetFunction(gemm_q8_0_bwd)");
-            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemmQ4_0Bwd, _bwdModule, "gemm_q4_0_bwd"), "ModuleGetFunction(gemm_q4_0_bwd)");
-            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemmF32Bwd, _bwdModule, "gemm_f32_bwd"), "ModuleGetFunction(gemm_f32_bwd)");
-            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnRmsNormBwd, _bwdModule, "tune_rmsnorm_bwd"), "ModuleGetFunction(tune_rmsnorm_bwd)");
-            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnResAddOut, _bwdModule, "tune_res_add_out"), "ModuleGetFunction(tune_res_add_out)");
-            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnScaleBuf, _bwdModule, "tune_scale_buf"), "ModuleGetFunction(tune_scale_buf)");
-            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnLoraProjLr, _bwdModule, "tune_lora_proj_lr"), "ModuleGetFunction(tune_lora_proj_lr)");
-            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnLoraAddB, _bwdModule, "tune_lora_add_b"), "ModuleGetFunction(tune_lora_add_b)");
-            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnLoraBwdDb, _bwdModule, "tune_lora_bwd_db"), "ModuleGetFunction(tune_lora_bwd_db)");
-            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnLoraBwdDlr, _bwdModule, "tune_lora_bwd_dlr"), "ModuleGetFunction(tune_lora_bwd_dlr)");
-            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnLoraBwdDa, _bwdModule, "tune_lora_bwd_da"), "ModuleGetFunction(tune_lora_bwd_da)");
-            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnLoraBwdDx, _bwdModule, "tune_lora_bwd_dx"), "ModuleGetFunction(tune_lora_bwd_dx)");
-            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnCeTileStats, _bwdModule, "tune_ce_tile_stats"), "ModuleGetFunction(tune_ce_tile_stats)");
-            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnCeFinalizeLoss, _bwdModule, "tune_ce_finalize_loss"), "ModuleGetFunction(tune_ce_finalize_loss)");
-            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnCeWriteGrad, _bwdModule, "tune_ce_write_grad"), "ModuleGetFunction(tune_ce_write_grad)");
+            _driver.Check(_driver.ModuleGetFunction(out _fnAttnTrainFwd, _bwdModule, "tune_attn_causal_gqa_fwd"), "ModuleGetFunction(tune_attn_causal_gqa_fwd)");
+            _driver.Check(_driver.ModuleGetFunction(out _fnAttnBwdPreprocessD, _bwdModule, "tune_attn_bwd_preprocess_d"), "ModuleGetFunction(tune_attn_bwd_preprocess_d)");
+            _driver.Check(_driver.ModuleGetFunction(out _fnAttnTrainBwdDq, _bwdModule, "tune_attn_causal_gqa_bwd_dq"), "ModuleGetFunction(tune_attn_causal_gqa_bwd_dq)");
+            _driver.Check(_driver.ModuleGetFunction(out _fnAttnTrainBwdDkDv, _bwdModule, "tune_attn_causal_gqa_bwd_dk_dv"), "ModuleGetFunction(tune_attn_causal_gqa_bwd_dk_dv)");
+            _driver.Check(_driver.ModuleGetFunction(out _fnGemmF32Batch, _bwdModule, "gemm_f32_batch"), "ModuleGetFunction(gemm_f32_batch)");
+            _driver.Check(_driver.ModuleGetFunction(out _fnGemmQ4_0Batch, _bwdModule, "gemm_q4_0_batch"), "ModuleGetFunction(gemm_q4_0_batch)");
+            _driver.Check(_driver.ModuleGetFunction(out _fnGemmQ4KBwd, _bwdModule, "gemm_q4_k_bwd"), "ModuleGetFunction(gemm_q4_k_bwd)");
+            _driver.Check(_driver.ModuleGetFunction(out _fnGemmQ6KBwd, _bwdModule, "gemm_q6_k_bwd"), "ModuleGetFunction(gemm_q6_k_bwd)");
+            _driver.Check(_driver.ModuleGetFunction(out _fnGemmQ8_0Bwd, _bwdModule, "gemm_q8_0_bwd"), "ModuleGetFunction(gemm_q8_0_bwd)");
+            _driver.Check(_driver.ModuleGetFunction(out _fnGemmQ4_0Bwd, _bwdModule, "gemm_q4_0_bwd"), "ModuleGetFunction(gemm_q4_0_bwd)");
+            _driver.Check(_driver.ModuleGetFunction(out _fnGemmF32Bwd, _bwdModule, "gemm_f32_bwd"), "ModuleGetFunction(gemm_f32_bwd)");
+            _driver.Check(_driver.ModuleGetFunction(out _fnRmsNormBwd, _bwdModule, "tune_rmsnorm_bwd"), "ModuleGetFunction(tune_rmsnorm_bwd)");
+            _driver.Check(_driver.ModuleGetFunction(out _fnResAddOut, _bwdModule, "tune_res_add_out"), "ModuleGetFunction(tune_res_add_out)");
+            _driver.Check(_driver.ModuleGetFunction(out _fnScaleBuf, _bwdModule, "tune_scale_buf"), "ModuleGetFunction(tune_scale_buf)");
+            _driver.Check(_driver.ModuleGetFunction(out _fnLoraProjLr, _bwdModule, "tune_lora_proj_lr"), "ModuleGetFunction(tune_lora_proj_lr)");
+            _driver.Check(_driver.ModuleGetFunction(out _fnLoraAddB, _bwdModule, "tune_lora_add_b"), "ModuleGetFunction(tune_lora_add_b)");
+            _driver.Check(_driver.ModuleGetFunction(out _fnLoraBwdDb, _bwdModule, "tune_lora_bwd_db"), "ModuleGetFunction(tune_lora_bwd_db)");
+            _driver.Check(_driver.ModuleGetFunction(out _fnLoraBwdDlr, _bwdModule, "tune_lora_bwd_dlr"), "ModuleGetFunction(tune_lora_bwd_dlr)");
+            _driver.Check(_driver.ModuleGetFunction(out _fnLoraBwdDa, _bwdModule, "tune_lora_bwd_da"), "ModuleGetFunction(tune_lora_bwd_da)");
+            _driver.Check(_driver.ModuleGetFunction(out _fnLoraBwdDx, _bwdModule, "tune_lora_bwd_dx"), "ModuleGetFunction(tune_lora_bwd_dx)");
+            _driver.Check(_driver.ModuleGetFunction(out _fnCeTileStats, _bwdModule, "tune_ce_tile_stats"), "ModuleGetFunction(tune_ce_tile_stats)");
+            _driver.Check(_driver.ModuleGetFunction(out _fnCeFinalizeLoss, _bwdModule, "tune_ce_finalize_loss"), "ModuleGetFunction(tune_ce_finalize_loss)");
+            _driver.Check(_driver.ModuleGetFunction(out _fnCeWriteGrad, _bwdModule, "tune_ce_write_grad"), "ModuleGetFunction(tune_ce_write_grad)");
 
             int initSeq = Math.Min(512, Math.Max(16, weights.ContextLength));
             _scratchXCap = (nuint)((long)initSeq * Math.Max(weights.EmbeddingLength, weights.FeedForwardLength) * sizeof(float));
             _scratchYCap = _scratchXCap;
-            _dScratchX = _gpu.AllocateDevice(_scratchXCap);
-            _dScratchY = _gpu.AllocateDevice(_scratchYCap);
+            _dScratchX = _driver.AllocateDevice(_scratchXCap);
+            _dScratchY = _driver.AllocateDevice(_scratchYCap);
 
             _ffnNormXCap = (nuint)((long)initSeq * weights.EmbeddingLength * sizeof(float));
-            _dFfnNormX = _gpu.AllocateDevice(_ffnNormXCap);
+            _dFfnNormX = _driver.AllocateDevice(_ffnNormXCap);
 
             _ffnGateCap = (nuint)((long)initSeq * weights.FeedForwardLength * sizeof(float));
-            _dFfnGate = _gpu.AllocateDevice(_ffnGateCap);
+            _dFfnGate = _driver.AllocateDevice(_ffnGateCap);
 
             _ffnUpCap = _ffnGateCap;
-            _dFfnUp = _gpu.AllocateDevice(_ffnUpCap);
+            _dFfnUp = _driver.AllocateDevice(_ffnUpCap);
 
             _ffnHiddenCap = _ffnGateCap;
-            _dFfnHidden = _gpu.AllocateDevice(_ffnHiddenCap);
+            _dFfnHidden = _driver.AllocateDevice(_ffnHiddenCap);
 
             _ffnDownOutCap = _ffnNormXCap;
-            _dFfnDownOut = _gpu.AllocateDevice(_ffnDownOutCap);
+            _dFfnDownOut = _driver.AllocateDevice(_ffnDownOutCap);
 
             int qDim = weights.HeadCount * weights.HeadDim;
             int kvDim = weights.HeadCountKv * weights.HeadDim;
             _qBufCap = (nuint)((long)initSeq * qDim * sizeof(float));
-            _dQBuf = _gpu.AllocateDevice(_qBufCap);
+            _dQBuf = _driver.AllocateDevice(_qBufCap);
 
             _kBufCap = (nuint)((long)initSeq * kvDim * sizeof(float));
-            _dKBuf = _gpu.AllocateDevice(_kBufCap);
+            _dKBuf = _driver.AllocateDevice(_kBufCap);
 
             _vBufCap = _kBufCap;
-            _dVBuf = _gpu.AllocateDevice(_vBufCap);
+            _dVBuf = _driver.AllocateDevice(_vBufCap);
 
             _attnOutCap = _qBufCap;
-            _dAttnOut = _gpu.AllocateDevice(_attnOutCap);
+            _dAttnOut = _driver.AllocateDevice(_attnOutCap);
             _dqCap = _qBufCap;
-            _dDq = _gpu.AllocateDevice(_dqCap);
+            _dDq = _driver.AllocateDevice(_dqCap);
             _dkCap = _kBufCap;
-            _dDk = _gpu.AllocateDevice(_dkCap);
+            _dDk = _driver.AllocateDevice(_dkCap);
             _dvCap = _kBufCap;
-            _dDv = _gpu.AllocateDevice(_dvCap);
+            _dDv = _driver.AllocateDevice(_dvCap);
 
             _attnLseCap = (nuint)((long)weights.HeadCount * initSeq * sizeof(float));
             _attnDCap = _attnLseCap;
-            _dAttnLse = _gpu.AllocateDevice(_attnLseCap);
-            _dAttnD = _gpu.AllocateDevice(_attnDCap);
+            _dAttnLse = _driver.AllocateDevice(_attnLseCap);
+            _dAttnD = _driver.AllocateDevice(_attnDCap);
 
             _loraTempCap = (nuint)((long)initSeq * 128 * sizeof(float));
-            _dLoraTemp = _gpu.AllocateDevice(_loraTempCap);
+            _dLoraTemp = _driver.AllocateDevice(_loraTempCap);
 
             EnsureCeCapacity(initSeq);
 
@@ -281,10 +324,12 @@ public sealed unsafe partial class GpuLoraEngine : IDisposable
         }
     }
 
-    private static byte[] LoadTuneBackwardCubin()
+    private static byte[] LoadTuneBackwardModule(bool isHip)
     {
+        string fileName = isHip ? "tune_bwd.hsaco" : "tune_bwd.cubin";
+        string resourceName = $"Glacier.Tune.Gpu.Kernels.{fileName}";
         var asm = typeof(GpuLoraEngine).Assembly;
-        using var stream = asm.GetManifestResourceStream("Glacier.Tune.Gpu.Kernels.tune_bwd.cubin");
+        using var stream = asm.GetManifestResourceStream(resourceName);
         if (stream != null)
         {
             using var ms = new MemoryStream();
@@ -292,13 +337,13 @@ public sealed unsafe partial class GpuLoraEngine : IDisposable
             return ms.ToArray();
         }
 
-        string localPath = Path.Combine(AppContext.BaseDirectory, "Gpu", "Kernels", "tune_bwd.cubin");
+        string localPath = Path.Combine(AppContext.BaseDirectory, "Gpu", "Kernels", fileName);
         if (File.Exists(localPath))
         {
             return File.ReadAllBytes(localPath);
         }
 
-        throw new FileNotFoundException("Embedded CUDA training module 'Glacier.Tune.Gpu.Kernels.tune_bwd.cubin' not found.");
+        throw new FileNotFoundException($"Embedded GPU training module '{resourceName}' not found.");
     }
 
     private void UploadBaseWeights()
@@ -312,7 +357,8 @@ public sealed unsafe partial class GpuLoraEngine : IDisposable
         int kvDim = nHeadsKv * headDim;
 
         double modelGb = (double)new FileInfo(_weights.Gguf.FilePath).Length / (1024 * 1024 * 1024);
-        GlacierDiagnostics.LogInformation($"  [GPU VRAM] Uploading {modelGb:F2} GB frozen base model weights into {_gpu.DeviceName} VRAM...");
+        string backendLabel = _driver.IsHip ? "HIP" : "CUDA";
+        GlacierDiagnostics.LogInformation($"  [GPU VRAM:{backendLabel}] Uploading {modelGb:F2} GB frozen base model weights into {_driver.DeviceName} ({_driver.ArchString}, warp={_driver.WarpSize}) VRAM...");
         var sw = Stopwatch.StartNew();
 
         for (int l = 0; l < _weights.BlockCount; l++)
@@ -320,89 +366,89 @@ public sealed unsafe partial class GpuLoraEngine : IDisposable
             var lw = _weights.Layers[l];
 
             nuint qBytes = (nuint)GgufTypes.GetRowBytes(lw.QType, dim) * (nuint)qDim;
-            _dQLayers[l] = _gpu.AllocateDevice(qBytes);
-            _gpu.CopyToDevice(_dQLayers[l], (IntPtr)lw.QWeight, qBytes);
+            _dQLayers[l] = _driver.AllocateDevice(qBytes);
+            _driver.CopyToDevice(_dQLayers[l], (IntPtr)lw.QWeight, qBytes);
 
             if (lw.QBias != null)
             {
                 nuint qBiasBytes = (nuint)(qDim * sizeof(float));
-                _dQBiasLayers[l] = _gpu.AllocateDevice(qBiasBytes);
-                _gpu.CopyToDevice(_dQBiasLayers[l], (IntPtr)lw.QBias, qBiasBytes);
+                _dQBiasLayers[l] = _driver.AllocateDevice(qBiasBytes);
+                _driver.CopyToDevice(_dQBiasLayers[l], (IntPtr)lw.QBias, qBiasBytes);
             }
 
             nuint kBytes = (nuint)GgufTypes.GetRowBytes(lw.KType, dim) * (nuint)kvDim;
-            _dKLayers[l] = _gpu.AllocateDevice(kBytes);
-            _gpu.CopyToDevice(_dKLayers[l], (IntPtr)lw.KWeight, kBytes);
+            _dKLayers[l] = _driver.AllocateDevice(kBytes);
+            _driver.CopyToDevice(_dKLayers[l], (IntPtr)lw.KWeight, kBytes);
 
             if (lw.KBias != null)
             {
                 nuint kBiasBytes = (nuint)(kvDim * sizeof(float));
-                _dKBiasLayers[l] = _gpu.AllocateDevice(kBiasBytes);
-                _gpu.CopyToDevice(_dKBiasLayers[l], (IntPtr)lw.KBias, kBiasBytes);
+                _dKBiasLayers[l] = _driver.AllocateDevice(kBiasBytes);
+                _driver.CopyToDevice(_dKBiasLayers[l], (IntPtr)lw.KBias, kBiasBytes);
             }
 
             nuint vBytes = (nuint)GgufTypes.GetRowBytes(lw.VType, dim) * (nuint)kvDim;
-            _dVLayers[l] = _gpu.AllocateDevice(vBytes);
-            _gpu.CopyToDevice(_dVLayers[l], (IntPtr)lw.VWeight, vBytes);
+            _dVLayers[l] = _driver.AllocateDevice(vBytes);
+            _driver.CopyToDevice(_dVLayers[l], (IntPtr)lw.VWeight, vBytes);
 
             if (lw.VBias != null)
             {
                 nuint vBiasBytes = (nuint)(kvDim * sizeof(float));
-                _dVBiasLayers[l] = _gpu.AllocateDevice(vBiasBytes);
-                _gpu.CopyToDevice(_dVBiasLayers[l], (IntPtr)lw.VBias, vBiasBytes);
+                _dVBiasLayers[l] = _driver.AllocateDevice(vBiasBytes);
+                _driver.CopyToDevice(_dVBiasLayers[l], (IntPtr)lw.VBias, vBiasBytes);
             }
 
             nuint attnOutBytes = (nuint)GgufTypes.GetRowBytes(lw.AttnOutType, qDim) * (nuint)dim;
-            _dAttnOutLayers[l] = _gpu.AllocateDevice(attnOutBytes);
-            _gpu.CopyToDevice(_dAttnOutLayers[l], (IntPtr)lw.AttnOutWeight, attnOutBytes);
+            _dAttnOutLayers[l] = _driver.AllocateDevice(attnOutBytes);
+            _driver.CopyToDevice(_dAttnOutLayers[l], (IntPtr)lw.AttnOutWeight, attnOutBytes);
 
             if (lw.AttnOutBias != null)
             {
                 nuint attnOutBiasBytes = (nuint)(dim * sizeof(float));
-                _dAttnOutBiasLayers[l] = _gpu.AllocateDevice(attnOutBiasBytes);
-                _gpu.CopyToDevice(_dAttnOutBiasLayers[l], (IntPtr)lw.AttnOutBias, attnOutBiasBytes);
+                _dAttnOutBiasLayers[l] = _driver.AllocateDevice(attnOutBiasBytes);
+                _driver.CopyToDevice(_dAttnOutBiasLayers[l], (IntPtr)lw.AttnOutBias, attnOutBiasBytes);
             }
 
             nuint gateBytes = (nuint)GgufTypes.GetRowBytes(lw.FfnGateType, dim) * (nuint)ffnDim;
-            _dGateLayers[l] = _gpu.AllocateDevice(gateBytes);
-            _gpu.CopyToDevice(_dGateLayers[l], (IntPtr)lw.FfnGateWeight, gateBytes);
+            _dGateLayers[l] = _driver.AllocateDevice(gateBytes);
+            _driver.CopyToDevice(_dGateLayers[l], (IntPtr)lw.FfnGateWeight, gateBytes);
 
             nuint upBytes = (nuint)GgufTypes.GetRowBytes(lw.FfnUpType, dim) * (nuint)ffnDim;
-            _dUpLayers[l] = _gpu.AllocateDevice(upBytes);
-            _gpu.CopyToDevice(_dUpLayers[l], (IntPtr)lw.FfnUpWeight, upBytes);
+            _dUpLayers[l] = _driver.AllocateDevice(upBytes);
+            _driver.CopyToDevice(_dUpLayers[l], (IntPtr)lw.FfnUpWeight, upBytes);
 
             nuint downBytes = (nuint)GgufTypes.GetRowBytes(lw.FfnDownType, ffnDim) * (nuint)dim;
-            _dDownLayers[l] = _gpu.AllocateDevice(downBytes);
-            _gpu.CopyToDevice(_dDownLayers[l], (IntPtr)lw.FfnDownWeight, downBytes);
+            _dDownLayers[l] = _driver.AllocateDevice(downBytes);
+            _driver.CopyToDevice(_dDownLayers[l], (IntPtr)lw.FfnDownWeight, downBytes);
 
             if (lw.AttnNormWeight != null)
             {
                 nuint normBytes = (nuint)(dim * sizeof(float));
-                _dAttnNormLayers[l] = _gpu.AllocateDevice(normBytes);
-                _gpu.CopyToDevice(_dAttnNormLayers[l], (IntPtr)lw.AttnNormWeight, normBytes);
+                _dAttnNormLayers[l] = _driver.AllocateDevice(normBytes);
+                _driver.CopyToDevice(_dAttnNormLayers[l], (IntPtr)lw.AttnNormWeight, normBytes);
             }
 
             if (lw.FfnNormWeight != null)
             {
                 nuint normBytes = (nuint)(dim * sizeof(float));
-                _dFfnNormLayers[l] = _gpu.AllocateDevice(normBytes);
-                _gpu.CopyToDevice(_dFfnNormLayers[l], (IntPtr)lw.FfnNormWeight, normBytes);
+                _dFfnNormLayers[l] = _driver.AllocateDevice(normBytes);
+                _driver.CopyToDevice(_dFfnNormLayers[l], (IntPtr)lw.FfnNormWeight, normBytes);
             }
         }
 
         if (_weights.OutNormWeight != null)
         {
             nuint outNormBytes = (nuint)(dim * sizeof(float));
-            _dOutNormWeight = _gpu.AllocateDevice(outNormBytes);
-            _gpu.CopyToDevice(_dOutNormWeight, (IntPtr)_weights.OutNormWeight, outNormBytes);
+            _dOutNormWeight = _driver.AllocateDevice(outNormBytes);
+            _driver.CopyToDevice(_dOutNormWeight, (IntPtr)_weights.OutNormWeight, outNormBytes);
         }
 
         nuint outBytes = (nuint)GgufTypes.GetRowBytes(_weights.OutType, dim) * (nuint)_weights.VocabSize;
-        _dLmHeadWeight = _gpu.AllocateDevice(outBytes);
-        _gpu.CopyToDevice(_dLmHeadWeight, (IntPtr)_weights.OutWeight, outBytes);
+        _dLmHeadWeight = _driver.AllocateDevice(outBytes);
+        _driver.CopyToDevice(_dLmHeadWeight, (IntPtr)_weights.OutWeight, outBytes);
 
         sw.Stop();
-        GlacierDiagnostics.LogInformation($"  [GPU VRAM] Model resident in GPU VRAM ({sw.Elapsed.TotalSeconds:F2}s, 100% Zero-Copy PCIe base weights)!");
+        GlacierDiagnostics.LogInformation($"  [GPU VRAM:{backendLabel}] Model resident in GPU VRAM ({sw.Elapsed.TotalSeconds:F2}s, 100% Zero-Copy PCIe base weights)!");
     }
 
     public IntPtr GetQ(int layer) => _dQLayers[layer];
@@ -426,71 +472,73 @@ public sealed unsafe partial class GpuLoraEngine : IDisposable
 
         if (s_current == this) s_current = null;
 
-        if (_gpu.Handle != IntPtr.Zero)
+        if (_driver == null) return;
+
+        if (_driver.Handle != IntPtr.Zero)
         {
-            CuDriver.CtxSetCurrent(_gpu.Handle);
+            _driver.MakeCurrent();
         }
 
         foreach (var kv in _loraBuffers)
         {
-            _gpu.FreeDevice(kv.Value.DA);
-            _gpu.FreeDevice(kv.Value.DB);
-            _gpu.FreeDevice(kv.Value.DGradA);
-            _gpu.FreeDevice(kv.Value.DGradB);
+            _driver.FreeDevice(kv.Value.DA);
+            _driver.FreeDevice(kv.Value.DB);
+            _driver.FreeDevice(kv.Value.DGradA);
+            _driver.FreeDevice(kv.Value.DGradB);
         }
         _loraBuffers.Clear();
 
         for (int l = 0; l < _dQLayers.Length; l++)
         {
-            _gpu.FreeDevice(_dQLayers[l]);
-            _gpu.FreeDevice(_dQBiasLayers[l]);
-            _gpu.FreeDevice(_dKLayers[l]);
-            _gpu.FreeDevice(_dKBiasLayers[l]);
-            _gpu.FreeDevice(_dVLayers[l]);
-            _gpu.FreeDevice(_dVBiasLayers[l]);
-            _gpu.FreeDevice(_dAttnOutLayers[l]);
-            _gpu.FreeDevice(_dAttnOutBiasLayers[l]);
-            _gpu.FreeDevice(_dGateLayers[l]);
-            _gpu.FreeDevice(_dUpLayers[l]);
-            _gpu.FreeDevice(_dDownLayers[l]);
-            _gpu.FreeDevice(_dAttnNormLayers[l]);
-            _gpu.FreeDevice(_dFfnNormLayers[l]);
+            _driver.FreeDevice(_dQLayers[l]);
+            _driver.FreeDevice(_dQBiasLayers[l]);
+            _driver.FreeDevice(_dKLayers[l]);
+            _driver.FreeDevice(_dKBiasLayers[l]);
+            _driver.FreeDevice(_dVLayers[l]);
+            _driver.FreeDevice(_dVBiasLayers[l]);
+            _driver.FreeDevice(_dAttnOutLayers[l]);
+            _driver.FreeDevice(_dAttnOutBiasLayers[l]);
+            _driver.FreeDevice(_dGateLayers[l]);
+            _driver.FreeDevice(_dUpLayers[l]);
+            _driver.FreeDevice(_dDownLayers[l]);
+            _driver.FreeDevice(_dAttnNormLayers[l]);
+            _driver.FreeDevice(_dFfnNormLayers[l]);
         }
 
-        _gpu.FreeDevice(_dOutNormWeight);
-        _gpu.FreeDevice(_dLmHeadWeight);
-        _gpu.FreeDevice(_dScratchX);
-        _gpu.FreeDevice(_dScratchY);
-        _gpu.FreeDevice(_dFfnNormX);
-        _gpu.FreeDevice(_dFfnGate);
-        _gpu.FreeDevice(_dFfnUp);
-        _gpu.FreeDevice(_dFfnHidden);
-        _gpu.FreeDevice(_dFfnDownOut);
-        _gpu.FreeDevice(_dQBuf);
-        _gpu.FreeDevice(_dKBuf);
-        _gpu.FreeDevice(_dVBuf);
-        _gpu.FreeDevice(_dAttnOut);
-        _gpu.FreeDevice(_dAttnLse);
-        _gpu.FreeDevice(_dAttnD);
-        _gpu.FreeDevice(_dDq);
-        _gpu.FreeDevice(_dDk);
-        _gpu.FreeDevice(_dDv);
-        _gpu.FreeDevice(_dLoraTemp);
-        _gpu.FreeDevice(_dCeMax);
-        _gpu.FreeDevice(_dCeArgMax);
-        _gpu.FreeDevice(_dCeSumOther);
-        _gpu.FreeDevice(_dCeTargetLogits);
-        _gpu.FreeDevice(_dCeInvDenom);
-        _gpu.FreeDevice(_dCeLosses);
-        _gpu.FreeDevice(_dCeTargetIds);
+        _driver.FreeDevice(_dOutNormWeight);
+        _driver.FreeDevice(_dLmHeadWeight);
+        _driver.FreeDevice(_dScratchX);
+        _driver.FreeDevice(_dScratchY);
+        _driver.FreeDevice(_dFfnNormX);
+        _driver.FreeDevice(_dFfnGate);
+        _driver.FreeDevice(_dFfnUp);
+        _driver.FreeDevice(_dFfnHidden);
+        _driver.FreeDevice(_dFfnDownOut);
+        _driver.FreeDevice(_dQBuf);
+        _driver.FreeDevice(_dKBuf);
+        _driver.FreeDevice(_dVBuf);
+        _driver.FreeDevice(_dAttnOut);
+        _driver.FreeDevice(_dAttnLse);
+        _driver.FreeDevice(_dAttnD);
+        _driver.FreeDevice(_dDq);
+        _driver.FreeDevice(_dDk);
+        _driver.FreeDevice(_dDv);
+        _driver.FreeDevice(_dLoraTemp);
+        _driver.FreeDevice(_dCeMax);
+        _driver.FreeDevice(_dCeArgMax);
+        _driver.FreeDevice(_dCeSumOther);
+        _driver.FreeDevice(_dCeTargetLogits);
+        _driver.FreeDevice(_dCeInvDenom);
+        _driver.FreeDevice(_dCeLosses);
+        _driver.FreeDevice(_dCeTargetIds);
 
-        if (_gpu.Handle != IntPtr.Zero)
+        if (_driver.Handle != IntPtr.Zero)
         {
-            CuDriver.CtxSetCurrent(_gpu.Handle);
-            if (_bwdModule != IntPtr.Zero) CuDriver.ModuleUnload(_bwdModule);
-            if (_module != IntPtr.Zero) CuDriver.ModuleUnload(_module);
+            _driver.MakeCurrent();
+            if (_bwdModule != IntPtr.Zero) _driver.ModuleUnload(_bwdModule);
+            if (_module != IntPtr.Zero) _driver.ModuleUnload(_module);
         }
 
-        _gpu.Dispose();
+        _driver.Dispose();
     }
 }

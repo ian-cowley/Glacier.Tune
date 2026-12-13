@@ -20,7 +20,7 @@ dotnet add package Glacier.Tune
 
 - **Target framework:** `.NET 10` (`net10.0`), `<IsAotCompatible>true</IsAotCompatible>`.
 - **Dependencies:** `Glacier.Inference` and `Glacier.Tensor`.
-- **Supported base GGUF weights for CUDA/SIMD training:** `Q4_K`, `Q6_K`, `Q8_0`, `Q4_0`, and `F32`.
+- **Supported base GGUF weights for CUDA, HIP, and SIMD training:** `Q4_K`, `Q6_K`, `Q8_0`, `Q4_0`, and `F32`.
 
 ---
 
@@ -45,7 +45,9 @@ var config = new LoraConfig
 using var model = GgufLoraModel.Load("models/Qwen2.5-7B-Instruct-Q4_K_M.gguf", config, device: "auto");
 ```
 
-- `device` accepts `"auto"`, `"gpu"` / `"cuda"`, or `"cpu"` (resolved via `GgufLoraModel.ResolveTarget`).
+- `device` accepts `"auto"`, `"cuda"` (`"gpu"` / `"nvidia"`), `"hip"` (`"rocm"` / `"amd"`), or `"cpu"` via `GgufLoraModel.ResolveTarget`.
+- `"auto"` selects NVIDIA CUDA first, then AMD ROCm/HIP, then CPU SIMD.
+- `GpuLoraEngine` accepts `GpuLoraBackend.Auto`, `GpuLoraBackend.Cuda`, or `GpuLoraBackend.Hip`.
 - `GgufLoraModel` supports both standard dense transformer blocks (`TransformerBlock`) and hybrid Gated DeltaNet layers (`GdnBlock`, inspected via `model.IsHybrid`).
 
 ### Preparing Datasets (`ChatMlDataset` & `Inkling2Dataset`)
@@ -146,7 +148,7 @@ sleep.SynapticPruning();
 bank.Save("expansion_bank.bin");
 ```
 
-Filter synthetic rollouts prior to distillation using `DreamQualityFilter.ComputeScore(dreamText, refText, dreamEmb, refEmb, alpha: 0.65f)`, which combines SIMD `CosineSimilarity` with normalized `FastLevenshtein` edit distance.
+Filter synthetic rollouts before distillation using `DreamQualityFilter.ComputeScore(dreamText, refText, dreamEmb, refEmb, alpha: 0.65f)`, which combines SIMD `CosineSimilarity` with normalized `FastLevenshtein` edit distance.
 
 ---
 
@@ -204,9 +206,25 @@ Console.WriteLine(report.FormatSummary());
 
 ---
 
-## 7. Building & Testing
+## 7. Building, Kernels & Testing
+
+1. Rebuild NVIDIA CUDA kernels (`tune_bwd.cubin`) on Windows or Linux with `nvcc`:
+
+```bash
+src/Glacier.Tune/Gpu/Kernels/build_tune_kernels.bat
+# or on Linux:
+bash src/Glacier.Tune/Gpu/Kernels/build_tune_kernels.sh
+```
+
+2. Rebuild AMD ROCm/HIP kernels (`tune_bwd.hsaco` for Wave32 and Wave64) on Linux with `/usr/bin/hipcc`:
+
+```bash
+bash src/Glacier.Tune/Gpu/Kernels/build_tune_kernels_hip.sh
+```
+
+3. Build and test the solution:
 
 ```bash
 dotnet build Glacier.Tune.slnx -c Release
-dotnet test tests/Glacier.Tune.Tests/Glacier.Tune.Tests.csproj -c Release
+dotnet test Glacier.Tune.slnx -c Release
 ```

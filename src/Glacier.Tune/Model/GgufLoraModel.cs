@@ -6,6 +6,7 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 using Glacier.Inference.Gguf;
+using Glacier.Inference.Gpu;
 using Glacier.Inference.Model;
 using Glacier.Inference.Quant;
 using Glacier.Inference.Tokenizer;
@@ -59,10 +60,10 @@ public sealed unsafe class GgufLoraModel : IDisposable
         _tokenizer = tokenizer;
         _config = config;
 
-        if (target is GpuTarget.Direct3D12 or GpuTarget.Vulkan or GpuTarget.Amd or GpuTarget.DualGpu)
+        if (target is GpuTarget.Direct3D12 or GpuTarget.Vulkan or GpuTarget.DualGpu)
         {
             throw new NotSupportedException(
-                $"GPU backend '{target}' is not supported by Glacier.Tune. GpuLoraEngine supports NVIDIA CUDA or CPU execution only.");
+                $"GPU backend '{target}' is not supported by Glacier.Tune. GpuLoraEngine supports NVIDIA CUDA, AMD ROCm/HIP, or CPU execution only.");
         }
 
         if (target is GpuTarget.Nvidia or GpuTarget.NvidiaTensorCore)
@@ -73,41 +74,74 @@ public sealed unsafe class GgufLoraModel : IDisposable
                     $"Explicit GPU target '{target}' does not support this model architecture ({unsupportedReason}). Use device=\"auto\" or \"cpu\" for CPU execution.");
             }
 
-            if (!Glacier.Inference.Gpu.GpuContext.IsSupported)
+            if (!NativeGpuDriver.IsCudaSupported)
             {
                 throw new PlatformNotSupportedException(
                     $"Explicit GPU target '{target}' was requested, but no CUDA-capable NVIDIA GPU or driver is available.");
             }
 
             _target = target;
-            _gpuEngine = new Glacier.Tune.Gpu.GpuLoraEngine(weights);
+            _gpuEngine = new Glacier.Tune.Gpu.GpuLoraEngine(weights, Glacier.Tune.Gpu.GpuLoraBackend.Cuda);
+        }
+        else if (target == GpuTarget.Amd)
+        {
+            if (!SupportsGpuEngine(weights, out string unsupportedReason))
+            {
+                throw new NotSupportedException(
+                    $"Explicit GPU target '{target}' does not support this model architecture ({unsupportedReason}). Use device=\"auto\" or \"cpu\" for CPU execution.");
+            }
+
+            if (!NativeGpuDriver.IsHipSupported)
+            {
+                throw new PlatformNotSupportedException(
+                    $"Explicit GPU target '{target}' was requested, but no ROCm/HIP-capable AMD GPU or driver is available.");
+            }
+
+            _target = GpuTarget.Amd;
+            _gpuEngine = new Glacier.Tune.Gpu.GpuLoraEngine(weights, Glacier.Tune.Gpu.GpuLoraBackend.Hip);
         }
         else if (target == GpuTarget.Auto)
         {
-            if (Glacier.Inference.Gpu.GpuContext.IsSupported)
+            if (SupportsGpuEngine(weights, out string autoUnsupportedReason))
             {
-                if (SupportsGpuEngine(weights, out string autoUnsupportedReason))
+                if (NativeGpuDriver.IsCudaSupported)
                 {
                     try
                     {
-                        _gpuEngine = new Glacier.Tune.Gpu.GpuLoraEngine(weights);
+                        _gpuEngine = new Glacier.Tune.Gpu.GpuLoraEngine(weights, Glacier.Tune.Gpu.GpuLoraBackend.Cuda);
                         _target = GpuTarget.Nvidia;
                     }
                     catch (Exception ex)
                     {
-                        GlacierDiagnostics.LogWarning($"[GPU WARNING] Failed to initialize GPU VRAM base engine ({ex.Message}). Falling back to CPU memory-mapped base execution.", ex);
+                        GlacierDiagnostics.LogWarning($"[GPU WARNING] Failed to initialize NVIDIA CUDA VRAM engine ({ex.Message}). Checking AMD ROCm/HIP or CPU fallback.", ex);
                         _gpuEngine = null;
                         _target = GpuTarget.Cpu;
                     }
                 }
-                else
+
+                if (_gpuEngine == null && NativeGpuDriver.IsHipSupported)
                 {
-                    GlacierDiagnostics.LogInformation($"[INFO] Architecture uses unsupported GPU features ({autoUnsupportedReason}); executing in pure-C# CPU mode.");
+                    try
+                    {
+                        _gpuEngine = new Glacier.Tune.Gpu.GpuLoraEngine(weights, Glacier.Tune.Gpu.GpuLoraBackend.Hip);
+                        _target = GpuTarget.Amd;
+                    }
+                    catch (Exception ex)
+                    {
+                        GlacierDiagnostics.LogWarning($"[GPU WARNING] Failed to initialize AMD ROCm/HIP VRAM engine ({ex.Message}). Falling back to CPU memory-mapped base execution.", ex);
+                        _gpuEngine = null;
+                        _target = GpuTarget.Cpu;
+                    }
+                }
+
+                if (_gpuEngine == null)
+                {
                     _target = GpuTarget.Cpu;
                 }
             }
             else
             {
+                GlacierDiagnostics.LogInformation($"[INFO] Architecture uses unsupported GPU features ({autoUnsupportedReason}); executing in pure-C# CPU mode.");
                 _target = GpuTarget.Cpu;
             }
         }
@@ -195,10 +229,10 @@ public sealed unsafe class GgufLoraModel : IDisposable
     public static GgufLoraModel Load(string ggufPath, LoraConfig? config = null, string? device = "auto")
     {
         var target = ResolveTarget(device);
-        if (target is GpuTarget.Direct3D12 or GpuTarget.Vulkan or GpuTarget.Amd or GpuTarget.DualGpu)
+        if (target is GpuTarget.Direct3D12 or GpuTarget.Vulkan or GpuTarget.DualGpu)
         {
             throw new NotSupportedException(
-                $"GPU backend '{target}' is not supported by Glacier.Tune. GpuLoraEngine supports NVIDIA CUDA or CPU execution only.");
+                $"GPU backend '{target}' is not supported by Glacier.Tune. GpuLoraEngine supports NVIDIA CUDA, AMD ROCm/HIP, or CPU execution only.");
         }
 
         var gguf = new GgufFile(ggufPath);
@@ -232,7 +266,7 @@ public sealed unsafe class GgufLoraModel : IDisposable
             "amd" or "rocm" or "hip" => GpuTarget.Amd,
             "dualgpu" => GpuTarget.DualGpu,
             _ => throw new ArgumentException(
-                $"Unknown compute device '{device}'. Supported values: auto, cpu, cuda, gpu, nvidia, tensorcore.",
+                $"Unknown compute device '{device}'. Supported values: auto, cpu, cuda, gpu, nvidia, tensorcore, amd, rocm, hip.",
                 nameof(device))
         };
     }

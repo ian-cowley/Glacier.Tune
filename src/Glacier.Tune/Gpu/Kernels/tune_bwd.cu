@@ -3,16 +3,15 @@
 // plus F32 / Q4_0 forward batch GEMMs for complete type parity in VRAM.
 //
 // Target Architectures:
-//   sm_75, sm_80, sm_86, sm_89, sm_90 + compute_75 PTX forward-compatibility.
+//   NVIDIA CUDA: sm_75, sm_80, sm_86, sm_89, sm_90 + compute_75 PTX forward-compatibility.
+//   AMD ROCm/HIP: Wave32 (gfx1150, gfx1100, gfx1200) and Wave64 (gfx90a, gfx942).
 
-#include <cuda_runtime.h>
-#include <cuda_fp16.h>
-#include <stdint.h>
+#include "hip_compat.cuh"
 
 #define QK_K 256
 #define QK8_0 32
 #define QK4_0 32
-#define WARP_SIZE 32
+#define WARP_SIZE GLACIER_WARP_SIZE
 
 #pragma pack(push, 1)
 struct BlockQ8_0 {
@@ -52,7 +51,7 @@ __device__ __forceinline__ void get_scale_min_k4(int j, const uint8_t* q, uint8_
 
 __device__ __forceinline__ float warp_reduce_sum(float val) {
     #pragma unroll
-    for (int offset = 16; offset > 0; offset /= 2) {
+    for (int offset = WARP_SIZE / 2; offset > 0; offset /= 2) {
         val += __shfl_down_sync(0xffffffff, val, offset);
     }
     return val;
@@ -90,9 +89,9 @@ __global__ void gemm_f32_batch(
     const float* __restrict__ bias,
     float* __restrict__ residual
 ) {
-    int warp_id = threadIdx.x / WARP_SIZE; // 0..3
-    int lane_id = threadIdx.x % WARP_SIZE; // 0..31
-    int row = blockIdx.x * 4 + warp_id;
+    int subwarp_id = threadIdx.x >> 5; // 0..3 (32-lane subwarps for Wave32 & Wave64 parity)
+    int lane_id = threadIdx.x & 31;    // 0..31
+    int row = blockIdx.x * 4 + subwarp_id;
     int t_base = blockIdx.y * 8;
 
     if (row >= m_rows || t_base >= batch_size) return;
@@ -102,7 +101,7 @@ __global__ void gemm_f32_batch(
     #pragma unroll
     for (int i = 0; i < 8; i++) acc[i] = 0.0f;
 
-    for (int c = lane_id; c < k_cols; c += WARP_SIZE) {
+    for (int c = lane_id; c < k_cols; c += 32) {
         float w = row_w[c];
         #pragma unroll
         for (int i = 0; i < 8; i++) {
@@ -117,7 +116,7 @@ __global__ void gemm_f32_batch(
     for (int i = 0; i < 8; i++) {
         int t = t_base + i;
         if (t < batch_size) {
-            float sum = warp_reduce_sum(acc[i]);
+            float sum = glacier_subwarp32_reduce_sum(acc[i]);
             if (lane_id == 0) {
                 if (bias != nullptr) sum += bias[row];
                 if (residual != nullptr) residual[(size_t)t * m_rows + row] += sum;
@@ -140,9 +139,9 @@ __global__ void gemm_q4_0_batch(
     const float* __restrict__ bias,
     float* __restrict__ residual
 ) {
-    int warp_id = threadIdx.x / WARP_SIZE;
-    int lane_id = threadIdx.x % WARP_SIZE;
-    int row = blockIdx.x * 4 + warp_id;
+    int subwarp_id = threadIdx.x >> 5;
+    int lane_id = threadIdx.x & 31;
+    int row = blockIdx.x * 4 + subwarp_id;
     int t_base = blockIdx.y * 8;
 
     if (row >= m_rows || t_base >= batch_size) return;
@@ -176,7 +175,7 @@ __global__ void gemm_q4_0_batch(
     for (int i = 0; i < 8; i++) {
         int t = t_base + i;
         if (t < batch_size) {
-            float sum = warp_reduce_sum(acc[i]);
+            float sum = glacier_subwarp32_reduce_sum(acc[i]);
             if (lane_id == 0) {
                 if (bias != nullptr) sum += bias[row];
                 if (residual != nullptr) residual[(size_t)t * m_rows + row] += sum;
@@ -550,7 +549,7 @@ __global__ void tune_attn_causal_gqa_fwd(
     if (h >= n_heads_q || i >= seq_len) return;
 
     int tid = threadIdx.x;
-    int num_warps = blockDim.x / WARP_SIZE;
+    int num_warps = (blockDim.x + WARP_SIZE - 1) / WARP_SIZE;
     int group_size = n_heads_q / n_heads_kv;
     int h_kv = h / group_size;
 
@@ -626,7 +625,7 @@ __global__ void tune_attn_bwd_preprocess_d(
     if (h >= n_heads_q || i >= seq_len) return;
 
     int tid = threadIdx.x;
-    int num_warps = blockDim.x / WARP_SIZE;
+    int num_warps = (blockDim.x + WARP_SIZE - 1) / WARP_SIZE;
     __shared__ float s_warp_sum[32];
 
     size_t offset = ((size_t)i * n_heads_q + h) * head_dim + tid;
@@ -661,7 +660,7 @@ __global__ void tune_attn_causal_gqa_bwd_dq(
     if (h >= n_heads_q || i >= seq_len) return;
 
     int tid = threadIdx.x;
-    int num_warps = blockDim.x / WARP_SIZE;
+    int num_warps = (blockDim.x + WARP_SIZE - 1) / WARP_SIZE;
     int group_size = n_heads_q / n_heads_kv;
     int h_kv = h / group_size;
 
@@ -738,7 +737,7 @@ __global__ void tune_attn_causal_gqa_bwd_dk_dv(
     if (kv_h >= n_heads_kv || j >= seq_len) return;
 
     int tid = threadIdx.x;
-    int num_warps = blockDim.x / WARP_SIZE;
+    int num_warps = (blockDim.x + WARP_SIZE - 1) / WARP_SIZE;
     int group_size = n_heads_q / n_heads_kv;
     int start_h = kv_h * group_size;
     int end_h = start_h + group_size;
@@ -815,7 +814,7 @@ __global__ void tune_rmsnorm_bwd(
     if (t >= seq_len) return;
 
     int tid = threadIdx.x;
-    int num_warps = blockDim.x / WARP_SIZE;
+    int num_warps = (blockDim.x + WARP_SIZE - 1) / WARP_SIZE;
     __shared__ float s_warp_sum[32];
 
     size_t row_off = (size_t)t * dim;
@@ -880,7 +879,7 @@ __global__ void tune_lora_proj_lr(
     if (r >= rank || t >= seq_len) return;
 
     int tid = threadIdx.x;
-    int num_warps = blockDim.x / WARP_SIZE;
+    int num_warps = (blockDim.x + WARP_SIZE - 1) / WARP_SIZE;
     __shared__ float s_warp_sum[32];
 
     const float* x_row = X + (size_t)t * in_f;
@@ -949,7 +948,7 @@ __global__ void tune_lora_bwd_dlr(
     if (r >= rank || t >= seq_len) return;
 
     int tid = threadIdx.x;
-    int num_warps = blockDim.x / WARP_SIZE;
+    int num_warps = (blockDim.x + WARP_SIZE - 1) / WARP_SIZE;
     __shared__ float s_warp_sum[32];
 
     const float* dy_row = dY + (size_t)t * out_f;
@@ -1013,7 +1012,7 @@ __global__ void tune_lora_bwd_dx(
 // =========================================================================
 __device__ __forceinline__ double warp_reduce_sum_f64(double val) {
     #pragma unroll
-    for (int offset = 16; offset > 0; offset /= 2) {
+    for (int offset = WARP_SIZE / 2; offset > 0; offset /= 2) {
         val += __shfl_down_sync(0xffffffff, val, offset);
     }
     return val;
@@ -1036,7 +1035,7 @@ __global__ void tune_ce_tile_stats(
     int tid = threadIdx.x;
     int warp_id = tid / WARP_SIZE;
     int lane_id = tid % WARP_SIZE;
-    int num_warps = blockDim.x / WARP_SIZE;
+    int num_warps = (blockDim.x + WARP_SIZE - 1) / WARP_SIZE;
 
     __shared__ float s_warp_max[32];
     __shared__ int s_warp_idx[32];
@@ -1057,7 +1056,7 @@ __global__ void tune_ce_tile_stats(
     }
 
     #pragma unroll
-    for (int offset = 16; offset > 0; offset /= 2) {
+    for (int offset = WARP_SIZE / 2; offset > 0; offset /= 2) {
         float o_val = __shfl_down_sync(0xffffffff, local_max, offset);
         int o_idx = __shfl_down_sync(0xffffffff, local_idx, offset);
         if (o_val > local_max || (o_val == local_max && o_idx >= 0 && (local_idx < 0 || o_idx < local_idx))) {
