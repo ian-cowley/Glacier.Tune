@@ -1,5 +1,9 @@
 # Changelog
 
+## v1.9.1 (2026-12-15)
+
+- **Dependency Alignment:** Aligned `Glacier.Gpu` and `Glacier.Tensor` package dependencies to `2.0.0`.
+
 ## v1.9.0 (2026-12-13)
 
 - **Dual-Backend NVIDIA CUDA & AMD ROCm/HIP Training (`GpuLoraEngine` + `NativeGpuDriver`):** Refactored `GpuLoraEngine`, `GpuLoraEngine.Forward.cs`, `GpuLoraEngine.Backward.cs`, `GpuLoraEngine.Memory.cs`, `GgufLoraModel`, `LoraAdapter`, and `LoraTrainer` to dispatch through `Glacier.Inference.Gpu.NativeGpuDriver`, supporting both NVIDIA CUDA (`nvcuda.dll` / `libcuda.so.1`) and AMD ROCm/HIP (`amdhip64.dll` / `libamdhip64.so`) with explicit `GpuLoraBackend` (`Auto`, `Cuda`, `Hip`) and `"hip"` / `"rocm"` / `"amd"` / `"cuda"` device selectors.

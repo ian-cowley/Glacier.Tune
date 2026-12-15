@@ -14,7 +14,7 @@
 
     <!-- NuGet Package Properties -->
     <PackageId>Glacier.Tune</PackageId>
-    <Version>1.9.0</Version>
+    <Version>1.9.1</Version>
     <Authors>Ian Cowley</Authors>
     <Company>Glacier High-Performance Ecosystem</Company>
     <Description>Pure C# .NET 10 LLM fine-tuning, PEFT (LoRA / QLoRA), continual learning Sleep consolidation, pre-allocated MoE expansion, and model alignment engine. Direct GGUF zero-copy memory-mapping, zero-allocation Autograd backpropagation, and instant adapter fusion.</Description>
@@ -24,7 +24,7 @@
     <RepositoryType>git</RepositoryType>
     <PackageTags>llm;fine-tuning;lora;qlora;peft;gguf;qwen;deep-learning;csharp;net10;glacier;continual-learning;sleep;gkd;moe</PackageTags>
     <PackageReadmeFile>README.md</PackageReadmeFile>
-    <PackageReleaseNotes>v1.9.0: Added dual-backend NVIDIA CUDA + AMD ROCm/HIP GPU training support via NativeGpuDriver, Wave32/Wave64-portable tune_bwd.hsaco kernels, explicit cuda/hip/rocm/amd device selection, and cross-vendor numerical parity tests.</PackageReleaseNotes>
+    <PackageReleaseNotes>v1.9.1: Aligned Glacier.Gpu and Glacier.Tensor package dependencies to 2.0.0.</PackageReleaseNotes>
   </PropertyGroup>
 
   <ItemGroup>
