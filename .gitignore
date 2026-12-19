@@ -40,6 +40,15 @@ appsettings*.json
 .env
 *.env
 *.env.*
+*.vault
+.vault_pass
+*.pem
+*.key
+*.pfx
+*.p12
+*.db
+*.db-shm
+*.db-wal
 
 # Scratch / working directories
 brain/

@@ -6,6 +6,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.X86;
+using System.Threading;
 using Glacier.Inference.Model;
 
 /// <summary>
@@ -77,7 +78,7 @@ public sealed unsafe class PreallocatedMoeExpansionBank : ISleepExpansionRouter,
     private MoeExpertSlotDescriptor* _descriptors;
     private int _activeExpertCount;
     private float _topKGateThreshold;
-    private bool _disposed;
+    private int _disposed;
 
     public int Dimension => _dimension;
     public int Rank => _rank;
@@ -160,7 +161,7 @@ public sealed unsafe class PreallocatedMoeExpansionBank : ISleepExpansionRouter,
     /// </summary>
     public int UnlockNextExpertSlot(ReadOnlySpan<float> initialCentroid, Random? rng = null)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         if (_activeExpertCount >= _maxExperts)
         {
             throw new InvalidOperationException($"Cannot unlock slot: All {_maxExperts} expert slots are active.");
@@ -206,7 +207,7 @@ public sealed unsafe class PreallocatedMoeExpansionBank : ISleepExpansionRouter,
     /// </summary>
     public void ActivateConsolidatedSlot(int slotIndex)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         ValidateSlotIndex(slotIndex);
         _descriptors[slotIndex].Status = MoeSlotStatus.Active;
     }
@@ -216,7 +217,7 @@ public sealed unsafe class PreallocatedMoeExpansionBank : ISleepExpansionRouter,
     /// </summary>
     public float* GetMatrixAPtr(int slotIndex)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         ValidateSlotIndex(slotIndex);
         return (float*)_descriptors[slotIndex].MatrixAPointer;
     }
@@ -226,7 +227,7 @@ public sealed unsafe class PreallocatedMoeExpansionBank : ISleepExpansionRouter,
     /// </summary>
     public float* GetMatrixBPtr(int slotIndex)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         ValidateSlotIndex(slotIndex);
         return (float*)_descriptors[slotIndex].MatrixBPointer;
     }
@@ -236,7 +237,7 @@ public sealed unsafe class PreallocatedMoeExpansionBank : ISleepExpansionRouter,
     /// </summary>
     public float* GetCentroidPtr(int slotIndex)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         ValidateSlotIndex(slotIndex);
         return (float*)_descriptors[slotIndex].CentroidPointer;
     }
@@ -252,7 +253,7 @@ public sealed unsafe class PreallocatedMoeExpansionBank : ISleepExpansionRouter,
         Span<float> deltaOutput,
         Span<float> rankScratch)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         if (input.Length < _dimension) throw new ArgumentException("Input too small.", nameof(input));
         if (deltaOutput.Length < _dimension) throw new ArgumentException("deltaOutput too small.", nameof(deltaOutput));
         if (rankScratch.Length < _rank) throw new ArgumentException("rankScratch too small.", nameof(rankScratch));
@@ -379,7 +380,7 @@ public sealed unsafe class PreallocatedMoeExpansionBank : ISleepExpansionRouter,
     /// </summary>
     public void Save(string filePath)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         if (string.IsNullOrWhiteSpace(filePath)) throw new ArgumentException("File path is required.", nameof(filePath));
 
         string? dir = Path.GetDirectoryName(Path.GetFullPath(filePath));
@@ -437,27 +438,61 @@ public sealed unsafe class PreallocatedMoeExpansionBank : ISleepExpansionRouter,
         int maxExperts = reader.ReadInt32();
         int activeCount = reader.ReadInt32();
 
+        const int MaxDimension = ushort.MaxValue;
+        const int MaxRank = 4_096;
+        const int MaxExperts = 256;
+        const long MaxTotalBytes = 2L * 1024 * 1024 * 1024;
+        if (dimension <= 0 || dimension > MaxDimension)
+            throw new InvalidDataException($"Corrupt MoE checkpoint dimension: {dimension}.");
+        if (rank <= 0 || rank > MaxRank)
+            throw new InvalidDataException($"Corrupt MoE checkpoint rank: {rank}.");
+        if (maxExperts <= 0 || maxExperts > MaxExperts)
+            throw new InvalidDataException($"Corrupt MoE checkpoint maxExperts: {maxExperts}.");
         if (activeCount < 0 || activeCount > maxExperts)
             throw new InvalidDataException($"Corrupt active expert count {activeCount} (max={maxExperts}).");
+
+        long aCountLong = checked((long)dimension * rank);
+        long bCountLong = checked((long)rank * dimension);
+        long perExpertAllocBytes = checked(((aCountLong + bCountLong + dimension) * sizeof(float)) + 192);
+        long totalAllocBytes = checked(perExpertAllocBytes * maxExperts);
+        if (totalAllocBytes > MaxTotalBytes)
+            throw new InvalidDataException($"Corrupt MoE checkpoint: pre-allocation of {totalAllocBytes} bytes exceeds the {MaxTotalBytes}-byte cap.");
+
+        long slotBytes = checked(1L + sizeof(float) + checked((dimension + aCountLong + bCountLong) * sizeof(float)));
+        long headerBytes = 24L;
+        long expectedBytes = checked(headerBytes + checked((long)activeCount * slotBytes));
+        if (fs.Length != expectedBytes)
+            throw new InvalidDataException($"Corrupt MoE checkpoint length: expected {expectedBytes} bytes, got {fs.Length}.");
 
         var bank = new PreallocatedMoeExpansionBank(dimension, rank, maxExperts);
         try
         {
-            int aCount = dimension * rank;
-            int bCount = rank * dimension;
+            int aCount = checked((int)aCountLong);
+            int bCount = checked((int)bCountLong);
 
             for (int i = 0; i < activeCount; i++)
             {
                 MoeSlotStatus status = (MoeSlotStatus)reader.ReadByte();
+                if (!Enum.IsDefined(status))
+                    throw new InvalidDataException($"Invalid MoeSlotStatus value {(byte)status} at slot {i}.");
                 float temp = reader.ReadSingle();
+                if (!float.IsFinite(temp))
+                    throw new InvalidDataException($"Non-finite RouterTemperature at slot {i}.");
 
                 ref MoeExpertSlotDescriptor desc = ref bank._descriptors[i];
                 desc.Status = status;
                 desc.RouterTemperature = temp;
 
-                ReadExactBytes(reader.BaseStream, new Span<byte>((byte*)desc.CentroidPointer, dimension * sizeof(float)));
-                ReadExactBytes(reader.BaseStream, new Span<byte>((byte*)desc.MatrixAPointer, aCount * sizeof(float)));
-                ReadExactBytes(reader.BaseStream, new Span<byte>((byte*)desc.MatrixBPointer, bCount * sizeof(float)));
+                var centroidSpan = new Span<byte>((byte*)desc.CentroidPointer, checked(dimension * sizeof(float)));
+                var matrixASpan = new Span<byte>((byte*)desc.MatrixAPointer, checked(aCount * sizeof(float)));
+                var matrixBSpan = new Span<byte>((byte*)desc.MatrixBPointer, checked(bCount * sizeof(float)));
+                ReadExactBytes(reader.BaseStream, centroidSpan);
+                ReadExactBytes(reader.BaseStream, matrixASpan);
+                ReadExactBytes(reader.BaseStream, matrixBSpan);
+
+                ValidateFinite(new ReadOnlySpan<float>((float*)desc.CentroidPointer, dimension), "Centroid", i);
+                ValidateFinite(new ReadOnlySpan<float>((float*)desc.MatrixAPointer, aCount), "MatrixA", i);
+                ValidateFinite(new ReadOnlySpan<float>((float*)desc.MatrixBPointer, bCount), "MatrixB", i);
             }
 
             bank._activeExpertCount = activeCount;
@@ -467,6 +502,15 @@ public sealed unsafe class PreallocatedMoeExpansionBank : ISleepExpansionRouter,
         {
             bank.Dispose();
             throw;
+        }
+    }
+
+    private static void ValidateFinite(ReadOnlySpan<float> values, string name, int slot)
+    {
+        for (int i = 0; i < values.Length; i++)
+        {
+            if (!float.IsFinite(values[i]))
+                throw new InvalidDataException($"Non-finite {name} value at slot {slot}, index {i}.");
         }
     }
 
@@ -485,7 +529,7 @@ public sealed unsafe class PreallocatedMoeExpansionBank : ISleepExpansionRouter,
 
     public void Dispose()
     {
-        if (!_disposed)
+        if (Interlocked.Exchange(ref _disposed, 1) == 0)
         {
             if (_buffer != null)
             {
@@ -493,7 +537,6 @@ public sealed unsafe class PreallocatedMoeExpansionBank : ISleepExpansionRouter,
                 _buffer = null;
                 _descriptors = null;
             }
-            _disposed = true;
         }
         GC.SuppressFinalize(this);
     }

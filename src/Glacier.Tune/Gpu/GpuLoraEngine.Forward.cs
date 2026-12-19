@@ -30,15 +30,11 @@ public sealed unsafe partial class GpuLoraEngine
         {
             if (bytesIn > _scratchXCap)
             {
-                _driver.FreeDevice(_dScratchX);
-                _dScratchX = _driver.AllocateDevice(bytesIn * 2);
-                _scratchXCap = bytesIn * 2;
+                ReallocScratch(ref _dScratchX, ref _scratchXCap, checked(bytesIn * 2));
             }
             if (bytesOut > _scratchYCap)
             {
-                _driver.FreeDevice(_dScratchY);
-                _dScratchY = _driver.AllocateDevice(bytesOut * 2);
-                _scratchYCap = bytesOut * 2;
+                ReallocScratch(ref _dScratchY, ref _scratchYCap, checked(bytesOut * 2));
             }
 
             _driver.CopyToDevice(_dScratchX, (IntPtr)x.DataPointer, bytesIn);
@@ -63,15 +59,11 @@ public sealed unsafe partial class GpuLoraEngine
         {
             if (bytesIn > _scratchXCap)
             {
-                _driver.FreeDevice(_dScratchX);
-                _dScratchX = _driver.AllocateDevice(bytesIn * 2);
-                _scratchXCap = bytesIn * 2;
+                ReallocScratch(ref _dScratchX, ref _scratchXCap, checked(bytesIn * 2));
             }
             if (bytesOut > _scratchYCap)
             {
-                _driver.FreeDevice(_dScratchY);
-                _dScratchY = _driver.AllocateDevice(bytesOut * 2);
-                _scratchYCap = bytesOut * 2;
+                ReallocScratch(ref _dScratchY, ref _scratchYCap, checked(bytesOut * 2));
             }
 
             _driver.CopyToDevice(_dScratchX, (IntPtr)pValidHidden, bytesIn);

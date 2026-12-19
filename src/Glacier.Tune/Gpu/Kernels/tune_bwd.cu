@@ -202,9 +202,10 @@ __global__ void gemm_q4_k_bwd(
     int col = sb * QK_K + c_local;
     int t_base = blockIdx.y * 8;
 
-    if (col >= k_cols || t_base >= batch_size) return;
+    if (t_base >= batch_size || k_cols <= 0) return;
 
     int nb = k_cols / QK_K;
+    bool col_valid = (col < k_cols && sb < nb);
     int ib = c_local >> 5;                      // 0..7
     int qs_idx = ((ib >> 1) << 5) + (c_local & 31); // 0..127
     int shift = (ib & 1) << 2;                  // 0 or 4
@@ -229,28 +230,32 @@ __global__ void gemm_q4_k_bwd(
         }
         __syncthreads();
 
-        for (int ri = 0; ri < r_count; ri++) {
-            const BlockQ4_K* blk = &W[(size_t)(r_base + ri) * nb + sb];
-            uint8_t sc, m;
-            get_scale_min_k4(ib, blk->scales, &sc, &m);
-            float d_sub = __half2float(blk->d) * (float)sc;
-            float m_sub = __half2float(blk->dmin) * (float)m;
-            uint8_t qnib = (blk->qs[qs_idx] >> shift) & 0x0F;
-            float w = d_sub * (float)qnib - m_sub;
+        if (col_valid) {
+            for (int ri = 0; ri < r_count; ri++) {
+                const BlockQ4_K* blk = &W[(size_t)(r_base + ri) * nb + sb];
+                uint8_t sc, m;
+                get_scale_min_k4(ib, blk->scales, &sc, &m);
+                float d_sub = __half2float(blk->d) * (float)sc;
+                float m_sub = __half2float(blk->dmin) * (float)m;
+                uint8_t qnib = (blk->qs[qs_idx] >> shift) & 0x0F;
+                float w = d_sub * (float)qnib - m_sub;
 
-            #pragma unroll
-            for (int ti = 0; ti < 8; ti++) {
-                acc[ti] += s_dy[ti][ri] * w;
+                #pragma unroll
+                for (int ti = 0; ti < 8; ti++) {
+                    acc[ti] += s_dy[ti][ri] * w;
+                }
             }
         }
         __syncthreads();
     }
 
-    #pragma unroll
-    for (int ti = 0; ti < 8; ti++) {
-        int t = t_base + ti;
-        if (t < batch_size) {
-            dX[(size_t)t * k_cols + col] += acc[ti];
+    if (col_valid) {
+        #pragma unroll
+        for (int ti = 0; ti < 8; ti++) {
+            int t = t_base + ti;
+            if (t < batch_size) {
+                dX[(size_t)t * k_cols + col] += acc[ti];
+            }
         }
     }
 }
@@ -272,9 +277,10 @@ __global__ void gemm_q6_k_bwd(
     int col = sb * QK_K + c_local;
     int t_base = blockIdx.y * 8;
 
-    if (col >= k_cols || t_base >= batch_size) return;
+    if (t_base >= batch_size || k_cols <= 0) return;
 
     int nb = k_cols / QK_K;
+    bool col_valid = (col < k_cols && sb < nb);
     int step = c_local >> 7;        // 0..1
     int rem = c_local & 127;        // 0..127
     int quad = rem >> 5;            // 0..3
@@ -306,26 +312,30 @@ __global__ void gemm_q6_k_bwd(
         }
         __syncthreads();
 
-        for (int ri = 0; ri < r_count; ri++) {
-            const BlockQ6_K* blk = &W[(size_t)(r_base + ri) * nb + sb];
-            uint8_t ql_nib = (blk->ql[ql_idx] >> ql_shift) & 0x0F;
-            uint8_t qh_bits = (blk->qh[qh_idx] >> qh_shift) & 0x03;
-            int q = (int)(ql_nib | (qh_bits << 4)) - 32;
-            float w = __half2float(blk->d) * (float)blk->scales[sc_idx] * (float)q;
+        if (col_valid) {
+            for (int ri = 0; ri < r_count; ri++) {
+                const BlockQ6_K* blk = &W[(size_t)(r_base + ri) * nb + sb];
+                uint8_t ql_nib = (blk->ql[ql_idx] >> ql_shift) & 0x0F;
+                uint8_t qh_bits = (blk->qh[qh_idx] >> qh_shift) & 0x03;
+                int q = (int)(ql_nib | (qh_bits << 4)) - 32;
+                float w = __half2float(blk->d) * (float)blk->scales[sc_idx] * (float)q;
 
-            #pragma unroll
-            for (int ti = 0; ti < 8; ti++) {
-                acc[ti] += s_dy[ti][ri] * w;
+                #pragma unroll
+                for (int ti = 0; ti < 8; ti++) {
+                    acc[ti] += s_dy[ti][ri] * w;
+                }
             }
         }
         __syncthreads();
     }
 
-    #pragma unroll
-    for (int ti = 0; ti < 8; ti++) {
-        int t = t_base + ti;
-        if (t < batch_size) {
-            dX[(size_t)t * k_cols + col] += acc[ti];
+    if (col_valid) {
+        #pragma unroll
+        for (int ti = 0; ti < 8; ti++) {
+            int t = t_base + ti;
+            if (t < batch_size) {
+                dX[(size_t)t * k_cols + col] += acc[ti];
+            }
         }
     }
 }
@@ -546,7 +556,7 @@ __global__ void tune_attn_causal_gqa_fwd(
 ) {
     int h = blockIdx.x;
     int i = blockIdx.y;
-    if (h >= n_heads_q || i >= seq_len) return;
+    if (h >= n_heads_q || i >= seq_len || n_heads_kv <= 0 || n_heads_q < n_heads_kv) return;
 
     int tid = threadIdx.x;
     int num_warps = (blockDim.x + WARP_SIZE - 1) / WARP_SIZE;
@@ -657,7 +667,7 @@ __global__ void tune_attn_causal_gqa_bwd_dq(
 ) {
     int h = blockIdx.x;
     int i = blockIdx.y;
-    if (h >= n_heads_q || i >= seq_len) return;
+    if (h >= n_heads_q || i >= seq_len || n_heads_kv <= 0 || n_heads_q < n_heads_kv) return;
 
     int tid = threadIdx.x;
     int num_warps = (blockDim.x + WARP_SIZE - 1) / WARP_SIZE;
@@ -734,7 +744,7 @@ __global__ void tune_attn_causal_gqa_bwd_dk_dv(
 ) {
     int kv_h = blockIdx.x;
     int j = blockIdx.y;
-    if (kv_h >= n_heads_kv || j >= seq_len) return;
+    if (kv_h >= n_heads_kv || j >= seq_len || n_heads_kv <= 0 || n_heads_q < n_heads_kv) return;
 
     int tid = threadIdx.x;
     int num_warps = (blockDim.x + WARP_SIZE - 1) / WARP_SIZE;
