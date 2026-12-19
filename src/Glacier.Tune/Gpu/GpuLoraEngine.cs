@@ -467,57 +467,59 @@ public sealed unsafe partial class GpuLoraEngine : IDisposable
 
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
-
-        if (s_current == this) s_current = null;
-
-        if (_driver == null) return;
-
-        if (_driver.Handle != IntPtr.Zero)
+        lock (_lifecycleLock)
         {
-            _driver.MakeCurrent();
-        }
+            if (_disposed) return;
+            _disposed = true;
 
-        foreach (var kv in _loraBuffers)
-        {
-            _driver.FreeDevice(kv.Value.DA);
-            _driver.FreeDevice(kv.Value.DB);
-            _driver.FreeDevice(kv.Value.DGradA);
-            _driver.FreeDevice(kv.Value.DGradB);
-        }
-        _loraBuffers.Clear();
+            if (s_current == this) s_current = null;
 
-        for (int l = 0; l < _dQLayers.Length; l++)
-        {
-            _driver.FreeDevice(_dQLayers[l]);
-            _driver.FreeDevice(_dQBiasLayers[l]);
-            _driver.FreeDevice(_dKLayers[l]);
-            _driver.FreeDevice(_dKBiasLayers[l]);
-            _driver.FreeDevice(_dVLayers[l]);
-            _driver.FreeDevice(_dVBiasLayers[l]);
-            _driver.FreeDevice(_dAttnOutLayers[l]);
-            _driver.FreeDevice(_dAttnOutBiasLayers[l]);
-            _driver.FreeDevice(_dGateLayers[l]);
-            _driver.FreeDevice(_dUpLayers[l]);
-            _driver.FreeDevice(_dDownLayers[l]);
-            _driver.FreeDevice(_dAttnNormLayers[l]);
-            _driver.FreeDevice(_dFfnNormLayers[l]);
-        }
+            if (_driver == null) return;
 
-        _driver.FreeDevice(_dOutNormWeight);
-        _driver.FreeDevice(_dLmHeadWeight);
-        _driver.FreeDevice(_dScratchX);
-        _driver.FreeDevice(_dScratchY);
-        _driver.FreeDevice(_dFfnNormX);
-        _driver.FreeDevice(_dFfnGate);
-        _driver.FreeDevice(_dFfnUp);
-        _driver.FreeDevice(_dFfnHidden);
-        _driver.FreeDevice(_dFfnDownOut);
-        _driver.FreeDevice(_dQBuf);
-        _driver.FreeDevice(_dKBuf);
-        _driver.FreeDevice(_dVBuf);
-        _driver.FreeDevice(_dAttnOut);
+            if (_driver.Handle != IntPtr.Zero)
+            {
+                _driver.MakeCurrent();
+            }
+
+            foreach (var kv in _loraBuffers)
+            {
+                _driver.FreeDevice(kv.Value.DA);
+                _driver.FreeDevice(kv.Value.DB);
+                _driver.FreeDevice(kv.Value.DGradA);
+                _driver.FreeDevice(kv.Value.DGradB);
+            }
+            _loraBuffers.Clear();
+
+            for (int l = 0; l < _dQLayers.Length; l++)
+            {
+                _driver.FreeDevice(_dQLayers[l]);
+                _driver.FreeDevice(_dQBiasLayers[l]);
+                _driver.FreeDevice(_dKLayers[l]);
+                _driver.FreeDevice(_dKBiasLayers[l]);
+                _driver.FreeDevice(_dVLayers[l]);
+                _driver.FreeDevice(_dVBiasLayers[l]);
+                _driver.FreeDevice(_dAttnOutLayers[l]);
+                _driver.FreeDevice(_dAttnOutBiasLayers[l]);
+                _driver.FreeDevice(_dGateLayers[l]);
+                _driver.FreeDevice(_dUpLayers[l]);
+                _driver.FreeDevice(_dDownLayers[l]);
+                _driver.FreeDevice(_dAttnNormLayers[l]);
+                _driver.FreeDevice(_dFfnNormLayers[l]);
+            }
+
+            _driver.FreeDevice(_dOutNormWeight);
+            _driver.FreeDevice(_dLmHeadWeight);
+            _driver.FreeDevice(_dScratchX);
+            _driver.FreeDevice(_dScratchY);
+            _driver.FreeDevice(_dFfnNormX);
+            _driver.FreeDevice(_dFfnGate);
+            _driver.FreeDevice(_dFfnUp);
+            _driver.FreeDevice(_dFfnHidden);
+            _driver.FreeDevice(_dFfnDownOut);
+            _driver.FreeDevice(_dQBuf);
+            _driver.FreeDevice(_dKBuf);
+            _driver.FreeDevice(_dVBuf);
+            _driver.FreeDevice(_dAttnOut);
         _driver.FreeDevice(_dAttnLse);
         _driver.FreeDevice(_dAttnD);
         _driver.FreeDevice(_dDq);
@@ -539,6 +541,7 @@ public sealed unsafe partial class GpuLoraEngine : IDisposable
             if (_module != IntPtr.Zero) _driver.ModuleUnload(_module);
         }
 
-        _driver.Dispose();
+            _driver.Dispose();
+        }
     }
 }

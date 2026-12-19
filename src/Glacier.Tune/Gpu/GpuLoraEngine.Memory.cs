@@ -17,6 +17,8 @@ public sealed unsafe partial class GpuLoraEngine
                 : GpuDeviceType.AmdDiscrete)
             : GpuDeviceType.NvidiaDiscrete;
 
+    private readonly object _lifecycleLock = new();
+
     public DeviceResidentTensor<float> AllocateResident(params ReadOnlySpan<int> shape)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
@@ -34,9 +36,12 @@ public sealed unsafe partial class GpuLoraEngine
             ResolveBufferDeviceType(),
             freeAction: ptr =>
             {
-                if (_disposed || _driver.Handle == IntPtr.Zero) return;
-                _driver.MakeCurrent();
-                _driver.FreeDevice(ptr);
+                lock (_lifecycleLock)
+                {
+                    if (_disposed || _driver.Handle == IntPtr.Zero) return;
+                    _driver.MakeCurrent();
+                    _driver.FreeDevice(ptr);
+                }
             });
         return new DeviceResidentTensor<float>(buf, s, Shape8.ComputeContiguousStrides(in s), 0);
     }
@@ -106,12 +111,32 @@ public sealed unsafe partial class GpuLoraEngine
                 nuint bBytes = checked((nuint)((long)adapter.AdapterB.ElementCount * sizeof(float)));
                 if (!_loraBuffers.TryGetValue(adapter, out var state))
                 {
+                    IntPtr dA = IntPtr.Zero;
+                    IntPtr dB = IntPtr.Zero;
+                    IntPtr dGradA = IntPtr.Zero;
+                    IntPtr dGradB = IntPtr.Zero;
+                    try
+                    {
+                        dA = _driver.AllocateDevice(aBytes);
+                        dB = _driver.AllocateDevice(bBytes);
+                        dGradA = _driver.AllocateDevice(aBytes);
+                        dGradB = _driver.AllocateDevice(bBytes);
+                    }
+                    catch
+                    {
+                        if (dGradB != IntPtr.Zero) _driver.FreeDevice(dGradB);
+                        if (dGradA != IntPtr.Zero) _driver.FreeDevice(dGradA);
+                        if (dB != IntPtr.Zero) _driver.FreeDevice(dB);
+                        if (dA != IntPtr.Zero) _driver.FreeDevice(dA);
+                        throw;
+                    }
+
                     state = new LoraGpuBuffers
                     {
-                        DA = _driver.AllocateDevice(aBytes),
-                        DB = _driver.AllocateDevice(bBytes),
-                        DGradA = _driver.AllocateDevice(aBytes),
-                        DGradB = _driver.AllocateDevice(bBytes),
+                        DA = dA,
+                        DB = dB,
+                        DGradA = dGradA,
+                        DGradB = dGradB,
                         ABytes = aBytes,
                         BBytes = bBytes
                     };
@@ -179,14 +204,31 @@ public sealed unsafe partial class GpuLoraEngine
         }
     }
 
+    private void FreeAndZero(ref IntPtr ptr, ref nuint cap)
+    {
+        IntPtr old = ptr;
+        ptr = IntPtr.Zero;
+        cap = 0;
+        if (old != IntPtr.Zero)
+        {
+            _driver.FreeDevice(old);
+        }
+    }
+
+    private void ReallocScratch(ref IntPtr ptr, ref nuint cap, nuint newCap)
+    {
+        FreeAndZero(ref ptr, ref cap);
+        IntPtr next = _driver.AllocateDevice(newCap);
+        ptr = next;
+        cap = newCap;
+    }
+
     private void EnsureLoraTempCapacity(int seqLen, int rank)
     {
         nuint needed = checked((nuint)((long)seqLen * rank * sizeof(float)));
         if (needed > _loraTempCap)
         {
-            _driver.FreeDevice(_dLoraTemp);
-            _loraTempCap = needed * 2;
-            _dLoraTemp = _driver.AllocateDevice(_loraTempCap);
+            ReallocScratch(ref _dLoraTemp, ref _loraTempCap, checked(needed * 2));
         }
     }
 
@@ -195,47 +237,50 @@ public sealed unsafe partial class GpuLoraEngine
         int cap = Math.Max(16, validCount);
         if (cap <= _ceTokenCap) return;
 
-        _driver.FreeDevice(_dCeMax);
-        _driver.FreeDevice(_dCeArgMax);
-        _driver.FreeDevice(_dCeSumOther);
-        _driver.FreeDevice(_dCeTargetLogits);
-        _driver.FreeDevice(_dCeInvDenom);
-        _driver.FreeDevice(_dCeLosses);
-        _driver.FreeDevice(_dCeTargetIds);
+        // Zero all pointers and capacity before allocating so OOM never causes double-free on Dispose.
+        _ceTokenCap = 0;
+        IntPtr oldMax = _dCeMax; _dCeMax = IntPtr.Zero;
+        IntPtr oldArgMax = _dCeArgMax; _dCeArgMax = IntPtr.Zero;
+        IntPtr oldSumOther = _dCeSumOther; _dCeSumOther = IntPtr.Zero;
+        IntPtr oldTargetLogits = _dCeTargetLogits; _dCeTargetLogits = IntPtr.Zero;
+        IntPtr oldInvDenom = _dCeInvDenom; _dCeInvDenom = IntPtr.Zero;
+        IntPtr oldLosses = _dCeLosses; _dCeLosses = IntPtr.Zero;
+        IntPtr oldTargetIds = _dCeTargetIds; _dCeTargetIds = IntPtr.Zero;
 
-        _ceTokenCap = cap * 2;
-        nuint c = (nuint)_ceTokenCap;
-        _dCeMax = _driver.AllocateDevice(c * sizeof(float));
-        _dCeArgMax = _driver.AllocateDevice(c * sizeof(int));
-        _dCeSumOther = _driver.AllocateDevice(c * sizeof(double));
-        _dCeTargetLogits = _driver.AllocateDevice(c * sizeof(float));
-        _dCeInvDenom = _driver.AllocateDevice(c * sizeof(double));
-        _dCeLosses = _driver.AllocateDevice(c * sizeof(float));
-        _dCeTargetIds = _driver.AllocateDevice(c * sizeof(int));
+        _driver.FreeDevice(oldMax);
+        _driver.FreeDevice(oldArgMax);
+        _driver.FreeDevice(oldSumOther);
+        _driver.FreeDevice(oldTargetLogits);
+        _driver.FreeDevice(oldInvDenom);
+        _driver.FreeDevice(oldLosses);
+        _driver.FreeDevice(oldTargetIds);
+
+        int newCap = checked(cap * 2);
+        nuint c = (nuint)newCap;
+        _dCeMax = _driver.AllocateDevice(checked(c * sizeof(float)));
+        _dCeArgMax = _driver.AllocateDevice(checked(c * sizeof(int)));
+        _dCeSumOther = _driver.AllocateDevice(checked(c * sizeof(double)));
+        _dCeTargetLogits = _driver.AllocateDevice(checked(c * sizeof(float)));
+        _dCeInvDenom = _driver.AllocateDevice(checked(c * sizeof(double)));
+        _dCeLosses = _driver.AllocateDevice(checked(c * sizeof(float)));
+        _dCeTargetIds = _driver.AllocateDevice(checked(c * sizeof(int)));
+        _ceTokenCap = newCap;
     }
 
     private void EnsureFfnCapacity(nuint normBytes, nuint ffnBytes)
     {
         if (normBytes > _ffnNormXCap)
         {
-            _driver.FreeDevice(_dFfnNormX);
-            _driver.FreeDevice(_dFfnDownOut);
-            _ffnNormXCap = normBytes * 2;
-            _ffnDownOutCap = _ffnNormXCap;
-            _dFfnNormX = _driver.AllocateDevice(_ffnNormXCap);
-            _dFfnDownOut = _driver.AllocateDevice(_ffnNormXCap);
+            nuint newCap = checked(normBytes * 2);
+            ReallocScratch(ref _dFfnNormX, ref _ffnNormXCap, newCap);
+            ReallocScratch(ref _dFfnDownOut, ref _ffnDownOutCap, newCap);
         }
         if (ffnBytes > _ffnGateCap)
         {
-            _driver.FreeDevice(_dFfnGate);
-            _driver.FreeDevice(_dFfnUp);
-            _driver.FreeDevice(_dFfnHidden);
-            _ffnGateCap = ffnBytes * 2;
-            _ffnUpCap = _ffnGateCap;
-            _ffnHiddenCap = _ffnGateCap;
-            _dFfnGate = _driver.AllocateDevice(_ffnGateCap);
-            _dFfnUp = _driver.AllocateDevice(_ffnGateCap);
-            _dFfnHidden = _driver.AllocateDevice(_ffnGateCap);
+            nuint newCap = checked(ffnBytes * 2);
+            ReallocScratch(ref _dFfnGate, ref _ffnGateCap, newCap);
+            ReallocScratch(ref _dFfnUp, ref _ffnUpCap, newCap);
+            ReallocScratch(ref _dFfnHidden, ref _ffnHiddenCap, newCap);
         }
     }
 
@@ -243,83 +288,60 @@ public sealed unsafe partial class GpuLoraEngine
     {
         if (normBytes > _ffnNormXCap)
         {
-            _driver.FreeDevice(_dFfnNormX);
-            _driver.FreeDevice(_dFfnDownOut);
-            _ffnNormXCap = normBytes * 2;
-            _ffnDownOutCap = _ffnNormXCap;
-            _dFfnNormX = _driver.AllocateDevice(_ffnNormXCap);
-            _dFfnDownOut = _driver.AllocateDevice(_ffnNormXCap);
+            nuint newCap = checked(normBytes * 2);
+            ReallocScratch(ref _dFfnNormX, ref _ffnNormXCap, newCap);
+            ReallocScratch(ref _dFfnDownOut, ref _ffnDownOutCap, newCap);
         }
         if (qBytes > _qBufCap)
         {
-            _driver.FreeDevice(_dQBuf);
-            _qBufCap = qBytes * 2;
-            _dQBuf = _driver.AllocateDevice(_qBufCap);
+            ReallocScratch(ref _dQBuf, ref _qBufCap, checked(qBytes * 2));
         }
         if (kvBytes > _kBufCap)
         {
-            _driver.FreeDevice(_dKBuf);
-            _driver.FreeDevice(_dVBuf);
-            _kBufCap = kvBytes * 2;
-            _vBufCap = _kBufCap;
-            _dKBuf = _driver.AllocateDevice(_kBufCap);
-            _dVBuf = _driver.AllocateDevice(_kBufCap);
+            nuint newCap = checked(kvBytes * 2);
+            ReallocScratch(ref _dKBuf, ref _kBufCap, newCap);
+            ReallocScratch(ref _dVBuf, ref _vBufCap, newCap);
         }
     }
 
     private void EnsureAttnCapacity(int seqLen, int nHeadsQ, int nHeadsKv, int headDim)
     {
-        int qDim = nHeadsQ * headDim;
-        int kvDim = nHeadsKv * headDim;
-        nuint attnOutBytes = (nuint)((long)seqLen * qDim * sizeof(float));
-        nuint lseBytes = (nuint)((long)nHeadsQ * seqLen * sizeof(float));
-        nuint kvBytes = (nuint)((long)seqLen * kvDim * sizeof(float));
+        int qDim = checked(nHeadsQ * headDim);
+        int kvDim = checked(nHeadsKv * headDim);
+        nuint attnOutBytes = checked((nuint)((long)seqLen * qDim * sizeof(float)));
+        nuint lseBytes = checked((nuint)((long)nHeadsQ * seqLen * sizeof(float)));
+        nuint kvBytes = checked((nuint)((long)seqLen * kvDim * sizeof(float)));
 
         if (attnOutBytes > _qBufCap)
         {
-            _driver.FreeDevice(_dQBuf);
-            _qBufCap = attnOutBytes * 2;
-            _dQBuf = _driver.AllocateDevice(_qBufCap);
+            ReallocScratch(ref _dQBuf, ref _qBufCap, checked(attnOutBytes * 2));
         }
         if (kvBytes > _kBufCap)
         {
-            _driver.FreeDevice(_dKBuf);
-            _driver.FreeDevice(_dVBuf);
-            _kBufCap = kvBytes * 2;
-            _vBufCap = _kBufCap;
-            _dKBuf = _driver.AllocateDevice(_kBufCap);
-            _dVBuf = _driver.AllocateDevice(_kBufCap);
+            nuint newCap = checked(kvBytes * 2);
+            ReallocScratch(ref _dKBuf, ref _kBufCap, newCap);
+            ReallocScratch(ref _dVBuf, ref _vBufCap, newCap);
         }
 
         if (attnOutBytes > _attnOutCap)
         {
-            _driver.FreeDevice(_dAttnOut);
-            _attnOutCap = attnOutBytes * 2;
-            _dAttnOut = _driver.AllocateDevice(_attnOutCap);
+            ReallocScratch(ref _dAttnOut, ref _attnOutCap, checked(attnOutBytes * 2));
         }
         if (lseBytes > _attnLseCap)
         {
-            _driver.FreeDevice(_dAttnLse);
-            _driver.FreeDevice(_dAttnD);
-            _attnLseCap = lseBytes * 2;
-            _attnDCap = _attnLseCap;
-            _dAttnLse = _driver.AllocateDevice(_attnLseCap);
-            _dAttnD = _driver.AllocateDevice(_attnDCap);
+            nuint newCap = checked(lseBytes * 2);
+            ReallocScratch(ref _dAttnLse, ref _attnLseCap, newCap);
+            ReallocScratch(ref _dAttnD, ref _attnDCap, newCap);
         }
         if (attnOutBytes > _dqCap)
         {
-            _driver.FreeDevice(_dDq);
-            _dqCap = attnOutBytes * 2;
-            _dDq = _driver.AllocateDevice(_dqCap);
+            ReallocScratch(ref _dDq, ref _dqCap, checked(attnOutBytes * 2));
         }
         if (kvBytes > _dkCap)
         {
-            _driver.FreeDevice(_dDk);
-            _driver.FreeDevice(_dDv);
-            _dkCap = kvBytes * 2;
-            _dvCap = _dkCap;
-            _dDk = _driver.AllocateDevice(_dkCap);
-            _dDv = _driver.AllocateDevice(_dvCap);
+            nuint newCap = checked(kvBytes * 2);
+            ReallocScratch(ref _dDk, ref _dkCap, newCap);
+            ReallocScratch(ref _dDv, ref _dvCap, newCap);
         }
     }
 }

@@ -659,6 +659,13 @@ public sealed unsafe class Inkling2HeadLoraTrainer
             normSq += (double)g * g;
         }
 
+        if (!double.IsFinite(normSq))
+        {
+            Array.Clear(gA);
+            Array.Clear(gB);
+            return;
+        }
+
         float clipScale = 1.0f;
         float gradNorm = (float)Math.Sqrt(normSq);
         if (maxGradNorm > 0f && gradNorm > maxGradNorm)
