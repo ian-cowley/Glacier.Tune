@@ -21,13 +21,16 @@ public enum GpuLoraBackend
     /// <summary>Forces NVIDIA CUDA (<c>nvcuda.dll</c> / <c>libcuda.so.1</c>).</summary>
     Cuda = 1,
     /// <summary>Forces AMD ROCm/HIP (<c>amdhip64.dll</c> / <c>libamdhip64.so</c>).</summary>
-    Hip = 2
+    Hip = 2,
+    /// <summary>Apple Silicon Metal 3/4 backend executed via <see cref="MetalLoraKernels"/>.</summary>
+    Metal = 3
 }
 
 /// <summary>
 /// High-performance GPU VRAM accelerator for Glacier.Tune.
 /// Uploads frozen base GGUF model weights to GPU VRAM once at startup,
 /// and executes batched sequence forward and backward GEMMs directly on NVIDIA CUDA or AMD ROCm/HIP devices.
+/// On Apple Silicon (macOS), use <see cref="MetalLoraKernels"/> for zero-copy UMA Metal 3/4 MSL kernel execution.
 /// </summary>
 public sealed unsafe partial class GpuLoraEngine : IDisposable
 {
@@ -208,6 +211,9 @@ public sealed unsafe partial class GpuLoraEngine : IDisposable
         {
             GpuLoraBackend.Cuda => NativeGpuDriver.CreateCuda(deviceOrdinal),
             GpuLoraBackend.Hip => NativeGpuDriver.CreateHip(deviceOrdinal),
+            GpuLoraBackend.Metal => throw new NotSupportedException(
+                "Apple Metal execution is provided directly by MetalLoraKernels using Glacier.Gpu.Drivers.MetalDriver.NativeRuntime. " +
+                "Full GpuLoraEngine model-resident Metal execution requires a published Glacier.Inference MetalGpuDriver."),
             GpuLoraBackend.Auto => NativeGpuDriver.IsCudaSupported
                 ? NativeGpuDriver.CreateCuda(deviceOrdinal)
                 : (NativeGpuDriver.IsHipSupported
