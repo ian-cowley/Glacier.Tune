@@ -435,11 +435,12 @@ public sealed unsafe class MetalLoraKernels : IDisposable
             int col = (int)gid.x * 128 + tid;
             int t_base = (int)gid.y * 8;
 
-            if (t_base >= p.batch_size) return;
+            if (t_base >= p.batch_size || p.k_cols <= 0) return;
 
             int nb = p.k_cols / QK8_0;
             int b = col >> 5;
             int elem = col & 31;
+            bool col_valid = (col < p.k_cols && b < nb);
 
             threadgroup float s_dy[8][16];
 
@@ -458,7 +459,7 @@ public sealed unsafe class MetalLoraKernels : IDisposable
                     : 0.0f;
                 threadgroup_barrier(mem_flags::mem_threadgroup);
 
-                if (col < p.k_cols) {
+                if (col_valid) {
                     for (int ri = 0; ri < r_count; ri++) {
                         ulong blk_off = ((ulong)(r_base + ri) * (ulong)nb + (ulong)b) * BLOCK_Q8_0_BYTES;
                         float w = read_f16_le(W + blk_off) * (float)(char)W[blk_off + 2ul + (ulong)elem];
@@ -470,7 +471,7 @@ public sealed unsafe class MetalLoraKernels : IDisposable
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }
 
-            if (col < p.k_cols) {
+            if (col_valid) {
                 for (int ti = 0; ti < 8; ti++) {
                     int t = t_base + ti;
                     if (t < p.batch_size) {
@@ -495,13 +496,14 @@ public sealed unsafe class MetalLoraKernels : IDisposable
             int col = (int)gid.x * 128 + tid;
             int t_base = (int)gid.y * 8;
 
-            if (t_base >= p.batch_size) return;
+            if (t_base >= p.batch_size || p.k_cols <= 0) return;
 
             int nb = p.k_cols / QK4_0;
             int b = col >> 5;
             int elem = col & 31;
             int qs_idx = elem & 15;
             int shift = (elem >> 4) << 2;
+            bool col_valid = (col < p.k_cols && b < nb);
 
             threadgroup float s_dy[8][16];
 
@@ -520,7 +522,7 @@ public sealed unsafe class MetalLoraKernels : IDisposable
                     : 0.0f;
                 threadgroup_barrier(mem_flags::mem_threadgroup);
 
-                if (col < p.k_cols) {
+                if (col_valid) {
                     for (int ri = 0; ri < r_count; ri++) {
                         ulong blk_off = ((ulong)(r_base + ri) * (ulong)nb + (ulong)b) * BLOCK_Q4_0_BYTES;
                         int q = ((int)(W[blk_off + 2ul + (ulong)qs_idx] >> shift) & 0x0F) - 8;
@@ -533,7 +535,7 @@ public sealed unsafe class MetalLoraKernels : IDisposable
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }
 
-            if (col < p.k_cols) {
+            if (col_valid) {
                 for (int ti = 0; ti < 8; ti++) {
                     int t = t_base + ti;
                     if (t < p.batch_size) {
@@ -612,7 +614,7 @@ public sealed unsafe class MetalLoraKernels : IDisposable
             uint tg_dim [[threads_per_threadgroup]]
         ) {
             int t = (int)gid;
-            if (t >= p.seq_len) return;
+            if (t >= p.seq_len || p.dim <= 0) return;
 
             threadgroup float s_sg_sum[32];
 
@@ -1494,6 +1496,7 @@ public sealed unsafe class MetalLoraKernels : IDisposable
         IntPtr pso = _pipelines[kernelName];
         IntPtr cb = _runtime.CreateCommandBuffer(_commandQueue);
         IntPtr enc = IntPtr.Zero;
+        bool ended = false;
         try
         {
             enc = _runtime.CreateComputeCommandEncoder(cb);
@@ -1501,12 +1504,27 @@ public sealed unsafe class MetalLoraKernels : IDisposable
             encodeArgs(enc);
             _runtime.DispatchThreadgroups(enc, threadgroupsPerGrid, threadsPerThreadgroup);
             _runtime.EndEncoding(enc);
+            ended = true;
             _runtime.Commit(cb);
             _runtime.WaitUntilCompleted(cb);
         }
         finally
         {
-            if (enc != IntPtr.Zero) _runtime.ReleaseObject(enc);
+            if (enc != IntPtr.Zero)
+            {
+                if (!ended)
+                {
+                    try
+                    {
+                        _runtime.EndEncoding(enc);
+                    }
+                    catch
+                    {
+                        // Preserve original exception while still releasing encoder and command buffer.
+                    }
+                }
+                _runtime.ReleaseObject(enc);
+            }
             _runtime.ReleaseObject(cb);
         }
     }
@@ -1517,6 +1535,7 @@ public sealed unsafe class MetalLoraKernels : IDisposable
         IntPtr pso = _pipelines[kernelName];
         IntPtr cb = _runtime.CreateCommandBuffer(_commandQueue);
         IntPtr enc = IntPtr.Zero;
+        bool ended = false;
         try
         {
             enc = _runtime.CreateComputeCommandEncoder(cb);
@@ -1524,12 +1543,27 @@ public sealed unsafe class MetalLoraKernels : IDisposable
             encodeArgs(enc);
             _runtime.DispatchThreads(enc, threadsPerGrid, threadsPerThreadgroup);
             _runtime.EndEncoding(enc);
+            ended = true;
             _runtime.Commit(cb);
             _runtime.WaitUntilCompleted(cb);
         }
         finally
         {
-            if (enc != IntPtr.Zero) _runtime.ReleaseObject(enc);
+            if (enc != IntPtr.Zero)
+            {
+                if (!ended)
+                {
+                    try
+                    {
+                        _runtime.EndEncoding(enc);
+                    }
+                    catch
+                    {
+                        // Preserve original exception while still releasing encoder and command buffer.
+                    }
+                }
+                _runtime.ReleaseObject(enc);
+            }
             _runtime.ReleaseObject(cb);
         }
     }
