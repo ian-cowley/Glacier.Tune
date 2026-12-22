@@ -6,6 +6,7 @@ All numbers below come from physical hardware runs using `Glacier.Tune.Benchmark
 
 - **Windows 11 Laptop:** AMD Ryzen AI 9 HX 370 (12 cores / 24 threads, AVX-512), NVIDIA GeForce RTX 4060 Laptop GPU (`8 GB GDDR6`, `sm_89`), AMD Radeon 890M (`gfx1150`), `.NET 10.0.16` (`.NET SDK 11.0.101`, Release x64).
 - **Linux EVO-X1 (Fedora 45):** AMD Ryzen AI 9 HX 370, AMD Radeon 890M (`gfx1150`, `64 GiB UMA`), ROCm `7.2.53211`, `.NET SDK 10.0.115` (Release x64).
+- **Apple Silicon M6 Mac Mini (`macOS 27.3.0`):** Apple M6 (12 cores: 2 Super + 4 Performance + 6 Efficiency, `AdvSimd.Arm64`), 12-core Apple M6 GPU (`MTLGPUFamilyApple11`, `SupportsMetal4=True`), `32 GiB` Unified Memory (`MTLResourceStorageModeShared`), `.NET 10.0.16` (Release Arm64).
 
 ## Reproduce Locally
 
@@ -78,7 +79,22 @@ Measured via `GradientAndGpuParityTests` on Windows 11 (`RTX 4060 CUDA` vs `Rade
 
 ---
 
-## 4. Historical Physical 7B LoRA Run (Pre-v1.0.7 Telemetry)
+## 4. Apple Silicon M6 Metal 4 Training Kernels (`MetalLoraKernels`, `v1.10.0`)
+
+Measured on Apple M6 Mac Mini (`MTLGPUFamilyApple11`, `32 GiB` Unified Memory, `macOS 27.3.0`, `.NET 10.0.16` Release Arm64) over zero-copy `MTLResourceStorageModeShared` buffers:
+
+| Kernel | Shape | Warmup / Iters | Median | Mean | p95 | Primary | Secondary |
+| :--- | :--- | :---: | ---: | ---: | ---: | ---: | ---: |
+| `gemm_f32_batch` | `B=8, K=1024, M=1024` | 5 / 30 | `0.1391 ms` | `0.1446 ms` | `0.2314 ms` | **`120.66 GFLOPS`** | `139.05 us` |
+| `gemm_q4_k_bwd` | `B=8, K=1024, M=1024` | 5 / 30 | `0.2792 ms` | `0.3024 ms` | `0.4864 ms` | **`60.09 GFLOPS`** | `279.20 us` |
+| `gemm_q8_0_bwd` | `B=8, K=1024, M=1024` | 5 / 30 | `0.2838 ms` | `0.2847 ms` | `0.3228 ms` | **`59.13 GFLOPS`** | `283.75 us` |
+| `rmsnorm_bwd` | `B=8, D=2048` | 5 / 40 | `0.1101 ms` | `0.1222 ms` | `0.1592 ms` | **`1.859 GB/s`** | `110.15 us` |
+| `lora_proj_lr` | `B=8, D=2048, R=16` | 5 / 40 | `0.1002 ms` | `0.1053 ms` | `0.1279 ms` | **`5.235 GFLOPS`** | `100.15 us` |
+| `ce_tile_stats` | `B=8, V=2048` | 5 / 40 | `0.1080 ms` | `0.1144 ms` | `0.1517 ms` | **`0.607 GB/s`** | `107.95 us` |
+
+---
+
+## 5. Historical Physical 7B LoRA Run (Pre-v1.0.7 Telemetry)
 
 Recorded on physical NVIDIA GeForce RTX 4060 Laptop GPU (8 GB VRAM) + AMD Ryzen AI 9 HX 370 using `Glacier.Tune.Demo` with `Qwen2.5-7B-Instruct-1M-Q4_K_M.gguf` (`4.36 GB` GGUF, `40,370,176` trainable LoRA parameters at `r=16, alpha=32`, max seq length `512`) over a 10-step run before v1.0.7 added full frozen base-weight transpose-GEMM backpropagation (`dX += dY * W_base`):
 
