@@ -190,12 +190,28 @@ public sealed unsafe class MetalLoraKernels : IDisposable
             float acc[8];
             for (int i = 0; i < 8; i++) acc[i] = 0.0f;
 
-            for (int c = lane_id; c < p.k_cols; c += 32) {
-                float w = row_w[c];
-                for (int i = 0; i < 8; i++) {
-                    int t = t_base + i;
-                    if (t < p.batch_size) {
-                        acc[i] = fma(w, X[(ulong)t * (ulong)p.k_cols + (ulong)c], acc[i]);
+            if ((p.k_cols & 3) == 0) {
+                int k4 = p.k_cols >> 2;
+                device const float4* w4 = (device const float4*)row_w;
+
+                for (int c4 = lane_id; c4 < k4; c4 += 32) {
+                    float4 w = w4[c4];
+                    for (int i = 0; i < 8; i++) {
+                        int t = t_base + i;
+                        if (t < p.batch_size) {
+                            device const float4* x4 = (device const float4*)(X + (ulong)t * (ulong)p.k_cols);
+                            acc[i] += dot(w, x4[c4]);
+                        }
+                    }
+                }
+            } else {
+                for (int c = lane_id; c < p.k_cols; c += 32) {
+                    float w = row_w[c];
+                    for (int i = 0; i < 8; i++) {
+                        int t = t_base + i;
+                        if (t < p.batch_size) {
+                            acc[i] = fma(w, X[(ulong)t * (ulong)p.k_cols + (ulong)c], acc[i]);
+                        }
                     }
                 }
             }
@@ -296,6 +312,7 @@ public sealed unsafe class MetalLoraKernels : IDisposable
             int shift = (ib & 1) << 2;
 
             threadgroup float s_dy[8][16];
+            threadgroup float2 s_dm[16][8];
 
             float acc[8];
             for (int i = 0; i < 8; i++) acc[i] = 0.0f;
@@ -311,18 +328,28 @@ public sealed unsafe class MetalLoraKernels : IDisposable
                     s_dy[ti][ri] = (t < p.batch_size && r < p.m_rows)
                         ? dY[(ulong)t * (ulong)p.m_rows + (ulong)r]
                         : 0.0f;
+                } else if (sb < nb) {
+                    // Threads 128..255 decode 16*8 sub-block (d_sub, m_sub) pairs once per super-block row!
+                    int idx = c_local - 128;
+                    int ri = idx >> 3;
+                    int sub = idx & 7;
+                    if (ri < r_count) {
+                        ulong blk_off = ((ulong)(r_base + ri) * (ulong)nb + (ulong)sb) * BLOCK_Q4_K_BYTES;
+                        uchar sc, m;
+                        get_scale_min_k4(sub, W + blk_off + 4ul, &sc, &m);
+                        s_dm[ri][sub] = float2(
+                            read_f16_le(W + blk_off) * (float)sc,
+                            read_f16_le(W + blk_off + 2ul) * (float)m);
+                    }
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
 
                 if (col_valid) {
                     for (int ri = 0; ri < r_count; ri++) {
                         ulong blk_off = ((ulong)(r_base + ri) * (ulong)nb + (ulong)sb) * BLOCK_Q4_K_BYTES;
-                        uchar sc, m;
-                        get_scale_min_k4(ib, W + blk_off + 4ul, &sc, &m);
-                        float d_sub = read_f16_le(W + blk_off) * (float)sc;
-                        float m_sub = read_f16_le(W + blk_off + 2ul) * (float)m;
+                        float2 dm = s_dm[ri][ib];
                         uchar qnib = (W[blk_off + 16ul + (ulong)qs_idx] >> shift) & 0x0F;
-                        float w = d_sub * (float)qnib - m_sub;
+                        float w = fma(dm.x, (float)qnib, -dm.y);
 
                         for (int ti = 0; ti < 8; ti++) {
                             acc[ti] = fma(s_dy[ti][ri], w, acc[ti]);
