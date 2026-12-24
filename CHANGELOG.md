@@ -1,5 +1,18 @@
 # Changelog
 
+## v1.10.0 (2026-12-21)
+
+- **Apple Silicon Metal 4 LoRA & Backward Kernels:** Added `MetalLoraKernels.cs` and wired Metal 4 dispatch into `GpuLoraEngine.cs` (`gemm_f32_batch`, `gemm_q4_k_bwd`, `gemm_q8_0_bwd`, `rmsnorm_bwd`, `lora_proj_lr`, `ce_tile_stats`), with `MetalTuneBackendTests.cs`.
+- **Hardening Since `v1.9.1`:** Fixed GPU backward kernels (`tune_bwd.cu` / `tune_bwd.hsaco`), VRAM reallocation, NaN handling in `TuneSimdMath.cs`, and MoE checkpoint loading (`PreallocatedMoeExpansionBank.cs`, `Inkling2HeadLoraTrainer.cs`); added `RemediationSafetyTests.cs`.
+- **NuGet Dependency Bumps:** `Glacier.Gpu` `2.0.0 -> 2.1.0`, `Glacier.Inference` `1.15.0 -> 1.16.0`, `Glacier.Tensor` `2.0.0 -> 2.1.0`.
+- **Verified Apple M6 Benchmarks** (`MTLGPUFamilyApple11`, `macOS 27.3.0`, `.NET 10.0.16`, Release, `DOTNET_GCHeapHardLimit=0x200000000`):
+  - `gemm_f32_batch` (`B=8,K=1024,M=1024`): `91.50 GFLOPS` (median `0.1834 ms`).
+  - `gemm_q4_k_bwd` (`B=8,K=1024,M=1024`): `43.86 GFLOPS` (median `0.3826 ms`).
+  - `gemm_q8_0_bwd` (`B=8,K=1024,M=1024`): `58.25 GFLOPS` (median `0.2880 ms`).
+  - `rmsnorm_bwd` (`B=8,D=2048`): `1.634 GB/s` (median `0.1253 ms`).
+  - `lora_proj_lr` (`B=8,D=2048,R=16`): `4.373 GFLOPS` (median `0.1199 ms`).
+  - `ce_tile_stats` (`B=8,V=2048`): `0.589 GB/s` (median `0.1113 ms`).
+
 ## v1.9.1 (2026-12-15)
 
 - **Dependency Alignment:** Aligned `Glacier.Gpu` and `Glacier.Tensor` package dependencies to `2.0.0`.

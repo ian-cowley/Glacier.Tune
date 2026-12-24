@@ -19,8 +19,8 @@ dotnet add package Glacier.Tune
 ```
 
 - **Target framework:** `.NET 10` (`net10.0`), `<IsAotCompatible>true</IsAotCompatible>`.
-- **Dependencies:** `Glacier.Inference` and `Glacier.Tensor`.
-- **Supported base GGUF weights for CUDA, HIP, and SIMD training:** `Q4_K`, `Q6_K`, `Q8_0`, `Q4_0`, and `F32`.
+- **Dependencies:** `Glacier.Inference` (`1.16.0`), `Glacier.Tensor` (`2.1.0`), and `Glacier.Gpu` (`2.1.0`).
+- **Supported base GGUF weights for CUDA, HIP, Apple Metal 4, and SIMD training:** `Q4_K`, `Q6_K`, `Q8_0`, `Q4_0`, and `F32`.
 
 ---
 

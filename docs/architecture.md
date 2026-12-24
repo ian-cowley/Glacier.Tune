@@ -6,7 +6,7 @@
 
 When targeting NVIDIA CUDA (`GpuTarget.Nvidia`) or AMD ROCm/HIP (`GpuTarget.Amd`), `GpuLoraEngine` (`GpuLoraEngine.cs`, `.Forward.cs`, `.Backward.cs`, `.Memory.cs`) dispatches through `Glacier.Inference.Gpu.NativeGpuDriver`. It uploads quantized base weights once into device memory and executes forward and backward kernels without per-step weight streaming.
 
-- **Backend Selection (`GpuLoraBackend`):** `GpuLoraEngine` accepts `Auto`, `Cuda`, or `Hip`. `GgufLoraModel.ResolveTarget` maps `"cuda"` / `"nvidia"` / `"gpu"` to CUDA and `"hip"` / `"rocm"` / `"amd"` to HIP. `"auto"` checks CUDA first, then HIP, then CPU SIMD.
+- **Backend Selection (`GpuLoraBackend`):** `GpuLoraEngine` accepts `Auto`, `Cuda`, `Hip`, or `Metal` (backed by `MetalLoraKernels` over `Glacier.Gpu` `MetalDriver.NativeRuntime` and zero-copy `MTLResourceStorageModeShared` UMA buffers on macOS Apple Silicon). `GgufLoraModel.ResolveTarget` maps `"cuda"` / `"nvidia"` / `"gpu"` to CUDA, `"hip"` / `"rocm"` / `"amd"` to HIP, and `"metal"` / `"apple"` to Apple Metal. `"auto"` checks CUDA, HIP, and Metal before falling back to CPU SIMD.
 - **Wave32 & Wave64 Portability (`hip_compat.cuh`):** `tune_bwd.cu` resolves `GLACIER_WARP_SIZE` at compile time (`32` on CUDA and RDNA `gfx1150`/`gfx1100`/`gfx1200`; `64` on CDNA `gfx90a`/`gfx942`). `gemm_f32_batch` and `gemm_q4_0_batch` use 32-lane subwarp reductions (`glacier_subwarp32_reduce_sum`), while attention kernels align block sizes to `driver.WarpSize`.
 - **Dual Binary Packaging:** `build_tune_kernels.bat` / `build_tune_kernels.sh` compile `tune_bwd.cubin` (`sm_75`–`sm_90`). `build_tune_kernels_hip.sh` compiles `tune_bwd.hsaco` with `-mcode-object-version=4` for Linux ROCm 7.x and Windows `amdhip64.dll` / `amdhip64_6.dll` / `amdhip64_7.dll`.
 
