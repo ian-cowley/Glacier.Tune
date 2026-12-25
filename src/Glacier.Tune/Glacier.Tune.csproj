@@ -14,7 +14,7 @@
 
     <!-- NuGet Package Properties -->
     <PackageId>Glacier.Tune</PackageId>
-    <Version>1.10.0</Version>
+    <Version>1.11.0</Version>
     <Authors>Ian Cowley</Authors>
     <Company>Glacier High-Performance Ecosystem</Company>
     <Description>Pure C# .NET 10 LLM fine-tuning, PEFT (LoRA / QLoRA), continual learning Sleep consolidation, pre-allocated MoE expansion, and model alignment engine. Direct GGUF zero-copy memory-mapping, zero-allocation Autograd backpropagation, and instant adapter fusion.</Description>
@@ -24,7 +24,8 @@
     <RepositoryType>git</RepositoryType>
     <PackageTags>llm;fine-tuning;lora;qlora;peft;gguf;qwen;deep-learning;csharp;net10;glacier;continual-learning;sleep;gkd;moe</PackageTags>
     <PackageReadmeFile>README.md</PackageReadmeFile>
-    <PackageReleaseNotes>v1.10.0: Added bare-metal Apple Silicon Metal 4 LoRA and backward MSL kernels (gemm_f32_batch, gemm_q4_k_bwd, gemm_q8_0_bwd, rmsnorm_bwd, lora_proj_lr, ce_tile_stats); aligned Glacier.Gpu 2.1.0, Glacier.Tensor 2.1.0, and Glacier.Inference 1.16.0 dependencies.
+    <PackageReleaseNotes>v1.11.0: Added native pure-C# LFM3/LFM2 LoRA SFT + DPO + GgufMerger + CUDA/HIP GpuLoraEngine support (Lfm3ShortConvBlock, SWA attention, per-head attn_gate, sandwich post-norms, dotted projection adapter loading/merging); aligned Glacier.Inference 1.16.3.
+v1.10.0: Added bare-metal Apple Silicon Metal 4 LoRA and backward MSL kernels (gemm_f32_batch, gemm_q4_k_bwd, gemm_q8_0_bwd, rmsnorm_bwd, lora_proj_lr, ce_tile_stats); aligned Glacier.Gpu 2.1.0, Glacier.Tensor 2.1.0, and Glacier.Inference 1.16.0 dependencies.
 v1.9.1: Aligned Glacier.Gpu and Glacier.Tensor package dependencies to 2.0.0.</PackageReleaseNotes>
   </PropertyGroup>
 
