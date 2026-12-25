@@ -156,6 +156,8 @@ public sealed unsafe partial class GpuLoraEngine : IDisposable
     private readonly IntPtr[] _dAttnGateLayers;
     private readonly IntPtr[] _dShortConvInLayers;
     private readonly IntPtr[] _dShortConvOutLayers;
+    private readonly IntPtr[] _dPleInpGateLayers;
+    private readonly IntPtr[] _dPleProjLayers;
     private readonly IntPtr[] _dGateLayers;
     private readonly IntPtr[] _dUpLayers;
     private readonly IntPtr[] _dDownLayers;
@@ -207,6 +209,8 @@ public sealed unsafe partial class GpuLoraEngine : IDisposable
         _dAttnGateLayers = new IntPtr[blockCount];
         _dShortConvInLayers = new IntPtr[blockCount];
         _dShortConvOutLayers = new IntPtr[blockCount];
+        _dPleInpGateLayers = new IntPtr[blockCount];
+        _dPleProjLayers = new IntPtr[blockCount];
         _dGateLayers = new IntPtr[blockCount];
         _dUpLayers = new IntPtr[blockCount];
         _dDownLayers = new IntPtr[blockCount];
@@ -296,12 +300,23 @@ public sealed unsafe partial class GpuLoraEngine : IDisposable
             _ffnDownOutCap = _ffnNormXCap;
             _dFfnDownOut = _driver.AllocateDevice(_ffnDownOutCap);
 
-            int qDim = weights.HeadCount * weights.HeadDim;
-            int kvDim = weights.HeadCountKv * weights.HeadDim;
-            _qBufCap = (nuint)((long)initSeq * qDim * sizeof(float));
+            int maxQDim = weights.HeadCount * weights.HeadDim;
+            int maxKvDim = weights.HeadCountKv * weights.HeadDim;
+            for (int l = 0; l < blockCount; l++)
+            {
+                var lw = weights.Layers[l];
+                if (lw == null) continue;
+                int lHeadDim = lw.HeadDim > 0 ? lw.HeadDim : weights.HeadDim;
+                int lHeadsKv = lw.HeadsKv > 0 ? lw.HeadsKv : weights.HeadCountKv;
+                int lQDim = weights.HeadCount * lHeadDim;
+                int lKvDim = lHeadsKv * lHeadDim;
+                if (lQDim > maxQDim) maxQDim = lQDim;
+                if (lKvDim > maxKvDim) maxKvDim = lKvDim;
+            }
+            _qBufCap = (nuint)((long)initSeq * maxQDim * sizeof(float));
             _dQBuf = _driver.AllocateDevice(_qBufCap);
 
-            _kBufCap = (nuint)((long)initSeq * kvDim * sizeof(float));
+            _kBufCap = (nuint)((long)initSeq * maxKvDim * sizeof(float));
             _dKBuf = _driver.AllocateDevice(_kBufCap);
 
             _vBufCap = _kBufCap;
@@ -411,26 +426,45 @@ public sealed unsafe partial class GpuLoraEngine : IDisposable
                     _driver.CopyToDevice(_dQBiasLayers[l], (IntPtr)lw.QBias, qBiasBytes);
                 }
 
-                nuint kBytes = (nuint)GgufTypes.GetRowBytes(lw.KType, dim) * (nuint)lKvDim;
-                _dKLayers[l] = _driver.AllocateDevice(kBytes);
-                _driver.CopyToDevice(_dKLayers[l], (IntPtr)lw.KWeight, kBytes);
-
-                if (lw.KBias != null)
+                if (lw.KWeight != null && lKvDim > 0)
                 {
-                    nuint kBiasBytes = (nuint)(lKvDim * sizeof(float));
-                    _dKBiasLayers[l] = _driver.AllocateDevice(kBiasBytes);
-                    _driver.CopyToDevice(_dKBiasLayers[l], (IntPtr)lw.KBias, kBiasBytes);
+                    nuint kBytes = (nuint)GgufTypes.GetRowBytes(lw.KType, dim) * (nuint)lKvDim;
+                    _dKLayers[l] = _driver.AllocateDevice(kBytes);
+                    _driver.CopyToDevice(_dKLayers[l], (IntPtr)lw.KWeight, kBytes);
+
+                    if (lw.KBias != null)
+                    {
+                        nuint kBiasBytes = (nuint)(lKvDim * sizeof(float));
+                        _dKBiasLayers[l] = _driver.AllocateDevice(kBiasBytes);
+                        _driver.CopyToDevice(_dKBiasLayers[l], (IntPtr)lw.KBias, kBiasBytes);
+                    }
                 }
 
-                nuint vBytes = (nuint)GgufTypes.GetRowBytes(lw.VType, dim) * (nuint)lKvDim;
-                _dVLayers[l] = _driver.AllocateDevice(vBytes);
-                _driver.CopyToDevice(_dVLayers[l], (IntPtr)lw.VWeight, vBytes);
-
-                if (lw.VBias != null)
+                if (lw.VWeight != null && lKvDim > 0)
                 {
-                    nuint vBiasBytes = (nuint)(lKvDim * sizeof(float));
-                    _dVBiasLayers[l] = _driver.AllocateDevice(vBiasBytes);
-                    _driver.CopyToDevice(_dVBiasLayers[l], (IntPtr)lw.VBias, vBiasBytes);
+                    nuint vBytes = (nuint)GgufTypes.GetRowBytes(lw.VType, dim) * (nuint)lKvDim;
+                    _dVLayers[l] = _driver.AllocateDevice(vBytes);
+                    _driver.CopyToDevice(_dVLayers[l], (IntPtr)lw.VWeight, vBytes);
+
+                    if (lw.VBias != null)
+                    {
+                        nuint vBiasBytes = (nuint)(lKvDim * sizeof(float));
+                        _dVBiasLayers[l] = _driver.AllocateDevice(vBiasBytes);
+                        _driver.CopyToDevice(_dVBiasLayers[l], (IntPtr)lw.VBias, vBiasBytes);
+                    }
+                }
+
+                if (_weights.HasDirectPle && _weights.EmbeddingLengthPerLayerInput > 0 &&
+                    lw.PleInpGateWeight != null && lw.PleProjWeight != null)
+                {
+                    int pleDim = _weights.EmbeddingLengthPerLayerInput;
+                    nuint pleGateBytes = (nuint)GgufTypes.GetRowBytes(lw.PleInpGateType, dim) * (nuint)pleDim;
+                    _dPleInpGateLayers[l] = _driver.AllocateDevice(pleGateBytes);
+                    _driver.CopyToDevice(_dPleInpGateLayers[l], (IntPtr)lw.PleInpGateWeight, pleGateBytes);
+
+                    nuint pleProjBytes = (nuint)GgufTypes.GetRowBytes(lw.PleProjType, pleDim) * (nuint)dim;
+                    _dPleProjLayers[l] = _driver.AllocateDevice(pleProjBytes);
+                    _driver.CopyToDevice(_dPleProjLayers[l], (IntPtr)lw.PleProjWeight, pleProjBytes);
                 }
 
                 if (lw.AttnGateWeight != null && !lw.IsGdn)
@@ -506,6 +540,8 @@ public sealed unsafe partial class GpuLoraEngine : IDisposable
     public IntPtr GetAttnGate(int layer) => _dAttnGateLayers[layer];
     public IntPtr GetShortConvIn(int layer) => _dShortConvInLayers[layer];
     public IntPtr GetShortConvOut(int layer) => _dShortConvOutLayers[layer];
+    public IntPtr GetPleInpGate(int layer) => _dPleInpGateLayers[layer];
+    public IntPtr GetPleProj(int layer) => _dPleProjLayers[layer];
     public IntPtr GetGate(int layer) => _dGateLayers[layer];
     public IntPtr GetUp(int layer) => _dUpLayers[layer];
     public IntPtr GetDown(int layer) => _dDownLayers[layer];
@@ -550,6 +586,8 @@ public sealed unsafe partial class GpuLoraEngine : IDisposable
                 _driver.FreeDevice(_dAttnGateLayers[l]);
                 _driver.FreeDevice(_dShortConvInLayers[l]);
                 _driver.FreeDevice(_dShortConvOutLayers[l]);
+                _driver.FreeDevice(_dPleInpGateLayers[l]);
+                _driver.FreeDevice(_dPleProjLayers[l]);
                 _driver.FreeDevice(_dGateLayers[l]);
                 _driver.FreeDevice(_dUpLayers[l]);
                 _driver.FreeDevice(_dDownLayers[l]);

@@ -22,10 +22,12 @@ public static unsafe class CausalAttentionKernel
         float* output,
         float* attnProbsStorage, // [nHeadsQ, seqLen, seqLen]
         int seqLen, int nHeadsQ, int nHeadsKv, int headDim,
-        int slidingWindow = 0)
+        int slidingWindow = 0,
+        float attentionScale = -1.0f,
+        float logitSoftcap = 0.0f)
     {
         int gqaRatio = nHeadsQ / nHeadsKv;
-        float scale = 1.0f / MathF.Sqrt(headDim);
+        float scale = attentionScale > 0.0f ? attentionScale : (1.0f / MathF.Sqrt(headDim));
 
         Parallel.For(0, nHeadsQ, h =>
         {
@@ -43,12 +45,16 @@ public static unsafe class CausalAttentionKernel
                     new Span<float>(pRow, jStart).Clear();
                 }
 
-                // 1. Q * K^T with causal (+ optional sliding window) mask
+                // 1. Q * K^T with causal (+ optional sliding window & logit softcap) mask
                 float maxScore = float.NegativeInfinity;
                 for (int j = jStart; j <= i; j++)
                 {
                     float* kVec = k + ((long)j * nHeadsKv + kvH) * headDim;
                     float score = LoraKernels.DotSimd(qVec, kVec, headDim) * scale;
+                    if (logitSoftcap > 0.0f)
+                    {
+                        score = logitSoftcap * MathF.Tanh(score / logitSoftcap);
+                    }
                     pRow[j] = score;
                     if (score > maxScore) maxScore = score;
                 }
@@ -88,10 +94,12 @@ public static unsafe class CausalAttentionKernel
         float* attnProbsStorage, // [nHeadsQ, seqLen, seqLen]
         float* dq, float* dk, float* dv,
         int seqLen, int nHeadsQ, int nHeadsKv, int headDim,
-        int slidingWindow = 0)
+        int slidingWindow = 0,
+        float attentionScale = -1.0f,
+        float logitSoftcap = 0.0f)
     {
         int gqaRatio = nHeadsQ / nHeadsKv;
-        float scale = 1.0f / MathF.Sqrt(headDim);
+        float scale = attentionScale > 0.0f ? attentionScale : (1.0f / MathF.Sqrt(headDim));
 
         new Span<float>(dq, checked(seqLen * nHeadsQ * headDim)).Clear();
         new Span<float>(dk, checked(seqLen * nHeadsKv * headDim)).Clear();
@@ -114,7 +122,7 @@ public static unsafe class CausalAttentionKernel
                 fixed (float* pDkWs = rentedDk)
                 fixed (float* pDvWs = rentedDv)
                 {
-                    RunBackwardCore(dOutput, q, k, v, attnProbsStorage, dq, dk, dv, pDkWs, pDvWs, seqLen, nHeadsQ, nHeadsKv, headDim, gqaRatio, scale, perHeadKvElements, slidingWindow);
+                    RunBackwardCore(dOutput, q, k, v, attnProbsStorage, dq, dk, dv, pDkWs, pDvWs, seqLen, nHeadsQ, nHeadsKv, headDim, gqaRatio, scale, perHeadKvElements, slidingWindow, logitSoftcap);
                 }
             }
             else
@@ -122,7 +130,7 @@ public static unsafe class CausalAttentionKernel
                 nuint workspaceBytes = checked((nuint)(totalWorkspaceElements * sizeof(float)));
                 nativeDk = (float*)NativeMemory.AllocZeroed(workspaceBytes);
                 nativeDv = (float*)NativeMemory.AllocZeroed(workspaceBytes);
-                RunBackwardCore(dOutput, q, k, v, attnProbsStorage, dq, dk, dv, nativeDk, nativeDv, seqLen, nHeadsQ, nHeadsKv, headDim, gqaRatio, scale, perHeadKvElements, slidingWindow);
+                RunBackwardCore(dOutput, q, k, v, attnProbsStorage, dq, dk, dv, nativeDk, nativeDv, seqLen, nHeadsQ, nHeadsKv, headDim, gqaRatio, scale, perHeadKvElements, slidingWindow, logitSoftcap);
             }
         }
         finally
@@ -142,7 +150,8 @@ public static unsafe class CausalAttentionKernel
         float* dkWorkspace, float* dvWorkspace,
         int seqLen, int nHeadsQ, int nHeadsKv, int headDim,
         int gqaRatio, float scale, long perHeadKvElements,
-        int slidingWindow)
+        int slidingWindow,
+        float logitSoftcap)
     {
         Parallel.For(0, nHeadsQ, h =>
         {
@@ -183,6 +192,19 @@ public static unsafe class CausalAttentionKernel
 
                     // 2. Softmax backward: dS = P * (dP - dot(P, dP)) * scale
                     ComputeDsRowSimd(pRow + jStart, dpRow.Slice(jStart, validLen), dsRow.Slice(jStart, validLen), dotPdP, scale, validLen);
+
+                    if (logitSoftcap > 0.0f)
+                    {
+                        float* qVecCap = q + ((long)i * nHeadsQ + h) * headDim;
+                        float invCap = 1.0f / logitSoftcap;
+                        for (int j = jStart; j <= i; j++)
+                        {
+                            float* kVec = k + ((long)j * nHeadsKv + kvH) * headDim;
+                            float raw = LoraKernels.DotSimd(qVecCap, kVec, headDim) * scale;
+                            float th = MathF.Tanh(raw * invCap);
+                            dsRow[j] *= (1.0f - th * th);
+                        }
+                    }
 
                     // 3. dQ += dS * K
                     float* dqVec = dq + ((long)i * nHeadsQ + h) * headDim;

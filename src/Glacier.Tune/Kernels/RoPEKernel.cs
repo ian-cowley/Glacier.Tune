@@ -74,16 +74,22 @@ public static unsafe class RoPEKernel
                         pSin[i] = s * sinSign;
                     }
 
-                    float* posQ = q + (long)pos * nHeadsQ * headDim;
-                    for (int h = 0; h < nHeadsQ; h++)
+                    if (q != null && nHeadsQ > 0)
                     {
-                        RotateHeadSimd(posQ + (long)h * headDim, pCos, pSin, halfDim);
+                        float* posQ = q + (long)pos * nHeadsQ * headDim;
+                        for (int h = 0; h < nHeadsQ; h++)
+                        {
+                            RotateHeadSimd(posQ + (long)h * headDim, pCos, pSin, halfDim);
+                        }
                     }
 
-                    float* posK = k + (long)pos * nHeadsKv * headDim;
-                    for (int h = 0; h < nHeadsKv; h++)
+                    if (k != null && nHeadsKv > 0)
                     {
-                        RotateHeadSimd(posK + (long)h * headDim, pCos, pSin, halfDim);
+                        float* posK = k + (long)pos * nHeadsKv * headDim;
+                        for (int h = 0; h < nHeadsKv; h++)
+                        {
+                            RotateHeadSimd(posK + (long)h * headDim, pCos, pSin, halfDim);
+                        }
                     }
                 }
             }

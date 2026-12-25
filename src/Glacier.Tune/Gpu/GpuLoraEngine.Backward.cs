@@ -549,6 +549,68 @@ public sealed unsafe partial class GpuLoraEngine
         return (float)(totalLoss / validCount);
     }
 
+    /// <summary>
+    /// Computes one vocabulary tile of LM-head forward logits on GPU VRAM and copies the tile to host memory.
+    /// Used when logit softcapping requires exact host-side tanh / chain-rule scaling between GPU tiles.
+    /// </summary>
+    public void ForwardLmHeadTile(
+        GgufType lmHeadType,
+        int vStart,
+        int vCount,
+        float* pValidHidden,
+        float* pTileLogitsOut,
+        int hiddenDim,
+        int validCount)
+    {
+        nuint hiddenBytes = (nuint)((long)validCount * hiddenDim * sizeof(float));
+        nuint tileBytes = (nuint)((long)validCount * vCount * sizeof(float));
+        int rowBytes = (int)GgufTypes.GetRowBytes(lmHeadType, hiddenDim);
+        IntPtr dTileW = _dLmHeadWeight + (nint)((long)vStart * rowBytes);
+
+        lock (_scratchLock)
+        {
+            if (hiddenBytes > _scratchXCap)
+                ReallocScratch(ref _dScratchX, ref _scratchXCap, checked(hiddenBytes * 2));
+            if (tileBytes > _scratchYCap)
+                ReallocScratch(ref _dScratchY, ref _scratchYCap, checked(tileBytes * 2));
+
+            _driver.CopyToDevice(_dScratchX, (IntPtr)pValidHidden, hiddenBytes);
+            LaunchGemmBatch(lmHeadType, _dScratchY, _dScratchX, dTileW, hiddenDim, vCount, validCount);
+            _driver.CopyToHost((IntPtr)pTileLogitsOut, _dScratchY, tileBytes);
+        }
+    }
+
+    /// <summary>
+    /// Accumulates one vocabulary tile of LM-head backward gradients on GPU VRAM into <paramref name="pValidGradAccum"/>.
+    /// </summary>
+    public void AccumulateLmHeadTileBackward(
+        GgufType lmHeadType,
+        int vStart,
+        int vCount,
+        float* pTileGradIn,
+        float* pValidGradAccum,
+        int hiddenDim,
+        int validCount)
+    {
+        nuint hiddenBytes = (nuint)((long)validCount * hiddenDim * sizeof(float));
+        nuint tileBytes = (nuint)((long)validCount * vCount * sizeof(float));
+        int rowBytes = (int)GgufTypes.GetRowBytes(lmHeadType, hiddenDim);
+        IntPtr dTileW = _dLmHeadWeight + (nint)((long)vStart * rowBytes);
+
+        lock (_scratchLock)
+        {
+            if (hiddenBytes > _scratchXCap)
+                ReallocScratch(ref _dScratchX, ref _scratchXCap, checked(hiddenBytes * 2));
+            if (tileBytes > _scratchYCap)
+                ReallocScratch(ref _dScratchY, ref _scratchYCap, checked(tileBytes * 2));
+
+            _driver.CopyToDevice(_dScratchY, (IntPtr)pTileGradIn, tileBytes);
+            _driver.CopyToDevice(_dScratchX, (IntPtr)pValidGradAccum, hiddenBytes);
+            LaunchGemmBwd(lmHeadType, _dScratchX, _dScratchY, dTileW, hiddenDim, vCount, validCount);
+            _driver.CopyToHost((IntPtr)pValidGradAccum, _dScratchX, hiddenBytes);
+        }
+    }
+
     private void LaunchCeTileStats(IntPtr dTileLogits, IntPtr dTargetIds, int vStart, int vCount, int validCount)
     {
         IntPtr dMax = _dCeMax;
