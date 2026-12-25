@@ -205,10 +205,12 @@ public sealed unsafe partial class GpuLoraEngine
         LoraAdapter vLora,
         int seqLen)
     {
+        var lw = _weights.Layers[layerIndex];
         int hiddenDim = _weights.EmbeddingLength;
-        int headDim = _weights.HeadDim;
+        int headDim = lw.HeadDim > 0 ? lw.HeadDim : _weights.HeadDim;
+        int nHeadsKv = lw.HeadsKv > 0 ? lw.HeadsKv : _weights.HeadCountKv;
         int qDim = _weights.HeadCount * headDim;
-        int kvDim = _weights.HeadCountKv * headDim;
+        int kvDim = nHeadsKv * headDim;
 
         nuint normBytes = (nuint)((long)seqLen * hiddenDim * sizeof(float));
         nuint qBytes = (nuint)((long)seqLen * qDim * sizeof(float));
@@ -219,8 +221,6 @@ public sealed unsafe partial class GpuLoraEngine
             EnsureQkvCapacity(normBytes, qBytes, kvBytes);
 
             _driver.CopyToDevice(_dFfnNormX, (IntPtr)norm1X.DataPointer, normBytes);
-
-            var lw = _weights.Layers[layerIndex];
 
             LaunchGemmBatch(lw.QType, _dQBuf, _dFfnNormX, _dQLayers[layerIndex], hiddenDim, qDim, seqLen, _dQBiasLayers[layerIndex]);
             LaunchGemmBatch(lw.KType, _dKBuf, _dFfnNormX, _dKLayers[layerIndex], hiddenDim, kvDim, seqLen, _dKBiasLayers[layerIndex]);

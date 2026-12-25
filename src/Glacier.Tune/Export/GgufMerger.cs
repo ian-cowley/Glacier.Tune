@@ -1039,9 +1039,9 @@ public static unsafe class GgufMerger
         layerIndex = -1;
         rawProj = string.Empty;
         var parts = tensorName.Split('.');
-        if (parts.Length == 4 && parts[0] == "blk" && int.TryParse(parts[1], out layerIndex) && parts[3] == "weight")
+        if (parts.Length >= 4 && parts[0] == "blk" && int.TryParse(parts[1], out layerIndex) && parts[^1] == "weight")
         {
-            rawProj = parts[2];
+            rawProj = parts.Length == 4 ? parts[2] : string.Join('.', parts, 2, parts.Length - 3);
             return true;
         }
         return false;
@@ -1189,10 +1189,12 @@ public static unsafe class GgufMerger
             "ffn_up" or "up_proj" => "ffn_up",
             "ffn_down" or "down_proj" => "ffn_down",
             "attn_qkv" or "in_proj_qkv" or "qkv_proj" => "attn_qkv",
-            "attn_gate" or "in_proj_z" => "attn_gate",
+            "attn_gate" or "in_proj_z" or "o_gate" => "attn_gate",
             "ssm_alpha" or "in_proj_a" or "alpha_proj" => "ssm_alpha",
             "ssm_beta" or "in_proj_b" or "beta_proj" => "ssm_beta",
             "ssm_out" or "out_proj" => "ssm_out",
+            "shortconv.in_proj" or "in_proj" or "shortconv_in_proj" => "shortconv.in_proj",
+            "shortconv.out_proj" or "shortconv_out_proj" => "shortconv.out_proj",
             _ => null
         };
     }
@@ -1274,13 +1276,14 @@ public static unsafe class GgufMerger
 
                 int elemCount = (int)elemCountLong;
                 var parts = name.Split('.');
-                if (parts.Length >= 5 && parts[0] == "blk" && int.TryParse(parts[1], out int layerIdx))
+                if (parts.Length >= 5 && parts[0] == "blk" && parts[^1] == "weight" && int.TryParse(parts[1], out int layerIdx))
                 {
                     if (layerIdx < 0 || layerIdx >= layerCount)
                         throw new InvalidDataException($"LoRA tensor '{name}' references out-of-range layer index {layerIdx} (layerCount={layerCount}).");
 
-                    string? canonicalProj = CanonicalizeProjection(parts[2]);
-                    string matrix = parts[3];
+                    string rawProjName = parts.Length == 5 ? parts[2] : string.Join('.', parts, 2, parts.Length - 4);
+                    string? canonicalProj = CanonicalizeProjection(rawProjName);
+                    string matrix = parts[^2];
                     if (canonicalProj != null && (matrix == "lora_a" || matrix == "lora_b"))
                     {
                         float[] data = new float[elemCount];

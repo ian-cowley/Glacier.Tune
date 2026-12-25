@@ -25,15 +25,18 @@ public sealed class BlockActivationState : IDisposable
     public Tensor<float>? QPreNorm { get; set; }
     public Tensor<float>? KPreNorm { get; set; }
     public Tensor<float>? QGate { get; set; }
+    public Tensor<float>? AttnGatePre { get; set; }
     public Tensor<float>? AttnOutPreGate { get; set; }
     public Tensor<float>? AttnProbs { get; set; }
     public Tensor<float>? AttnLse { get; set; }
     public Tensor<float>? AttnOut { get; set; }
+    public Tensor<float>? AttnOutPreNorm { get; set; }
     public Tensor<float>? X1 { get; set; }
     public Tensor<float>? Norm2X { get; set; }
     public Tensor<float>? Gate { get; set; }
     public Tensor<float>? Up { get; set; }
     public Tensor<float>? Hidden { get; set; }
+    public Tensor<float>? FfnOutPreNorm { get; set; }
 
     public void Dispose()
     {
@@ -44,15 +47,18 @@ public sealed class BlockActivationState : IDisposable
         QPreNorm?.Dispose();
         KPreNorm?.Dispose();
         QGate?.Dispose();
+        AttnGatePre?.Dispose();
         AttnOutPreGate?.Dispose();
         AttnProbs?.Dispose();
         AttnLse?.Dispose();
         AttnOut?.Dispose();
+        AttnOutPreNorm?.Dispose();
         X1?.Dispose();
         Norm2X?.Dispose();
         Gate?.Dispose();
         Up?.Dispose();
         Hidden?.Dispose();
+        FfnOutPreNorm?.Dispose();
     }
 }
 
@@ -101,6 +107,7 @@ public sealed unsafe class TransformerBlock : ITuneBlock
     private readonly int _nHeadsKv;
     private readonly int _headDim;
     private readonly int _ropeDim;
+    private readonly int _slidingWindow;
     private readonly float* _ropeFreqs;
     private readonly float _ropeFreqBase;
     private readonly float _rmsNormEps;
@@ -112,6 +119,7 @@ public sealed unsafe class TransformerBlock : ITuneBlock
     private readonly LoraAdapter _kProj;
     private readonly LoraAdapter _vProj;
     private readonly LoraAdapter? _qkvProj;
+    private readonly LoraAdapter? _attnGateProj;
     private readonly LoraAdapter _oProj;
     private readonly LoraAdapter _gateProj;
     private readonly LoraAdapter _upProj;
@@ -128,6 +136,7 @@ public sealed unsafe class TransformerBlock : ITuneBlock
     public LoraAdapter KProj => _kProj;
     public LoraAdapter VProj => _vProj;
     public LoraAdapter? QkvProj => _qkvProj;
+    public LoraAdapter? AttnGateProj => _attnGateProj;
     public LoraAdapter OProj => _oProj;
     public LoraAdapter GateProj => _gateProj;
     public LoraAdapter UpProj => _upProj;
@@ -146,7 +155,8 @@ public sealed unsafe class TransformerBlock : ITuneBlock
         LoraConfig config,
         GpuTarget target = GpuTarget.Auto,
         int ropeDim = -1,
-        float* ropeFreqs = null)
+        float* ropeFreqs = null,
+        int slidingWindow = 0)
     {
         _layerIndex = layerIndex;
         _weights = weights;
@@ -156,6 +166,7 @@ public sealed unsafe class TransformerBlock : ITuneBlock
         _nHeadsKv = nHeadsKv;
         _headDim = headDim;
         _ropeDim = (ropeDim > 0 && ropeDim <= headDim) ? ropeDim : headDim;
+        _slidingWindow = Math.Max(0, slidingWindow);
         _ropeFreqs = ropeFreqs;
         _ropeFreqBase = ropeFreqBase;
         _rmsNormEps = rmsNormEps;
@@ -190,6 +201,17 @@ public sealed unsafe class TransformerBlock : ITuneBlock
             _vProj = new LoraAdapter(_hiddenDim, kvDim, config.Rank, config.Alpha, DeriveSeed(baseSeed, layerIndex, 2), target, HasTarget(config, "v_proj", "attn_v"));
         }
 
+        if (_weights.AttnGateWeight != null && !_weights.IsGdn)
+        {
+            int gateOutDim = _weights.AttnGateOutDim > 0 ? _weights.AttnGateOutDim : _nHeadsQ;
+            if (gateOutDim != _nHeadsQ)
+            {
+                throw new NotSupportedException(
+                    $"Unsupported attn_gate output dimension {gateOutDim} on layer {layerIndex}; expected per-head scalar gate ({_nHeadsQ}).");
+            }
+            _attnGateProj = new LoraAdapter(_hiddenDim, _nHeadsQ, config.Rank, config.Alpha, DeriveSeed(baseSeed, layerIndex, 8), target, HasTarget(config, "attn_gate", "o_gate"));
+        }
+
         _oProj = new LoraAdapter(qDim, _hiddenDim, config.Rank, config.Alpha, DeriveSeed(baseSeed, layerIndex, 3), target, HasTarget(config, "o_proj", "attn_output"));
 
         _gateProj = new LoraAdapter(_hiddenDim, _ffnDim, config.Rank, config.Alpha, DeriveSeed(baseSeed, layerIndex, 4), target, HasTarget(config, "gate_proj", "ffn_gate"));
@@ -200,6 +222,7 @@ public sealed unsafe class TransformerBlock : ITuneBlock
         RegisterAdapter(_kProj);
         RegisterAdapter(_vProj);
         if (_qkvProj != null) RegisterAdapter(_qkvProj);
+        if (_attnGateProj != null) RegisterAdapter(_attnGateProj);
         RegisterAdapter(_oProj);
         RegisterAdapter(_gateProj);
         RegisterAdapter(_upProj);
@@ -244,6 +267,7 @@ public sealed unsafe class TransformerBlock : ITuneBlock
         _qProj.SetGpuBaseWeights(engine, engine.GetQ(_layerIndex), engine.GetQBias(_layerIndex));
         _kProj.SetGpuBaseWeights(engine, engine.GetK(_layerIndex), engine.GetKBias(_layerIndex));
         _vProj.SetGpuBaseWeights(engine, engine.GetV(_layerIndex), engine.GetVBias(_layerIndex));
+        _attnGateProj?.SetGpuBaseWeights(engine, engine.GetAttnGate(_layerIndex));
         _oProj.SetGpuBaseWeights(engine, engine.GetAttnOut(_layerIndex), engine.GetAttnOutBias(_layerIndex));
         _gateProj.SetGpuBaseWeights(engine, engine.GetGate(_layerIndex));
         _upProj.SetGpuBaseWeights(engine, engine.GetUp(_layerIndex));
@@ -272,6 +296,7 @@ public sealed unsafe class TransformerBlock : ITuneBlock
         _kProj.UpdateAlpha(alpha);
         _vProj.UpdateAlpha(alpha);
         _qkvProj?.UpdateAlpha(alpha);
+        _attnGateProj?.UpdateAlpha(alpha);
         _oProj.UpdateAlpha(alpha);
         _gateProj.UpdateAlpha(alpha);
         _upProj.UpdateAlpha(alpha);
@@ -286,6 +311,7 @@ public sealed unsafe class TransformerBlock : ITuneBlock
             "attn_k" or "k_proj" => _kProj,
             "attn_v" or "v_proj" => _vProj,
             "attn_qkv" or "qkv_proj" => _qkvProj,
+            "attn_gate" or "o_gate" => _attnGateProj,
             "attn_output" or "o_proj" => _oProj,
             "ffn_gate" or "gate_proj" => _gateProj,
             "ffn_up" or "up_proj" => _upProj,
@@ -301,6 +327,7 @@ public sealed unsafe class TransformerBlock : ITuneBlock
         if (_kProj.IsEnabled) count += 2;
         if (_vProj.IsEnabled) count += 2;
         if (_qkvProj != null && _qkvProj.IsEnabled) count += 2;
+        if (_attnGateProj != null && _attnGateProj.IsEnabled) count += 2;
         if (_oProj.IsEnabled) count += 2;
         if (_gateProj.IsEnabled) count += 2;
         if (_upProj.IsEnabled) count += 2;
@@ -314,6 +341,7 @@ public sealed unsafe class TransformerBlock : ITuneBlock
         TuneBlockSerialization.WriteAdapterPair(bw, _layerIndex, "attn_k", _kProj);
         TuneBlockSerialization.WriteAdapterPair(bw, _layerIndex, "attn_v", _vProj);
         TuneBlockSerialization.WriteAdapterPair(bw, _layerIndex, "attn_qkv", _qkvProj);
+        TuneBlockSerialization.WriteAdapterPair(bw, _layerIndex, "attn_gate", _attnGateProj);
         TuneBlockSerialization.WriteAdapterPair(bw, _layerIndex, "attn_output", _oProj);
         TuneBlockSerialization.WriteAdapterPair(bw, _layerIndex, "ffn_gate", _gateProj);
         TuneBlockSerialization.WriteAdapterPair(bw, _layerIndex, "ffn_up", _upProj);
@@ -326,6 +354,7 @@ public sealed unsafe class TransformerBlock : ITuneBlock
         TuneBlockSerialization.WriteManifestEntry(writer, _layerIndex, "k_proj", _kProj);
         TuneBlockSerialization.WriteManifestEntry(writer, _layerIndex, "v_proj", _vProj);
         TuneBlockSerialization.WriteManifestEntry(writer, _layerIndex, "attn_qkv", _qkvProj);
+        TuneBlockSerialization.WriteManifestEntry(writer, _layerIndex, "attn_gate", _attnGateProj);
         TuneBlockSerialization.WriteManifestEntry(writer, _layerIndex, "o_proj", _oProj);
         TuneBlockSerialization.WriteManifestEntry(writer, _layerIndex, "gate_proj", _gateProj);
         TuneBlockSerialization.WriteManifestEntry(writer, _layerIndex, "up_proj", _upProj);
@@ -460,6 +489,8 @@ public sealed unsafe class TransformerBlock : ITuneBlock
 
         bool canUseGpuAttn = gpu != null &&
                              !_weights.HasQGate &&
+                             _attnGateProj == null &&
+                             _slidingWindow <= 0 &&
                              _weights.AttnQNormWeight == null &&
                              _weights.AttnKNormWeight == null &&
                              _ropeDim == _headDim &&
@@ -488,7 +519,7 @@ public sealed unsafe class TransformerBlock : ITuneBlock
                 CausalAttentionKernel.Forward(
                     (float*)q.DataPointer, (float*)k.DataPointer, (float*)v.DataPointer,
                     (float*)attnOutPreGate.DataPointer, (float*)attnProbs.DataPointer,
-                    seqLen, _nHeadsQ, _nHeadsKv, _headDim);
+                    seqLen, _nHeadsQ, _nHeadsKv, _headDim, _slidingWindow);
 
                 float* pPre = (float*)attnOutPreGate.DataPointer;
                 float* pGate = (float*)qGate!.DataPointer;
@@ -511,12 +542,50 @@ public sealed unsafe class TransformerBlock : ITuneBlock
                     attnOutPreGate.Dispose();
                 }
             }
+            else if (_attnGateProj != null)
+            {
+                var attnOutPreGate = new Tensor<float>(seqLen, qDim);
+                CausalAttentionKernel.Forward(
+                    (float*)q.DataPointer, (float*)k.DataPointer, (float*)v.DataPointer,
+                    (float*)attnOutPreGate.DataPointer, (float*)attnProbs.DataPointer,
+                    seqLen, _nHeadsQ, _nHeadsKv, _headDim, _slidingWindow);
+
+                var attnGatePre = new Tensor<float>(seqLen, _nHeadsQ);
+                _attnGateProj.Forward(_weights.AttnGateType, _weights.AttnGateWeight, null, norm1X, attnGatePre, seqLen);
+
+                float* pPre = (float*)attnOutPreGate.DataPointer;
+                float* pGate = (float*)attnGatePre.DataPointer;
+                float* pOut = (float*)attnOut.DataPointer;
+                for (int t = 0; t < seqLen; t++)
+                {
+                    for (int h = 0; h < _nHeadsQ; h++)
+                    {
+                        float sig = 1.0f / (1.0f + MathF.Exp(-pGate[(long)t * _nHeadsQ + h]));
+                        long off = ((long)t * _nHeadsQ + h) * _headDim;
+                        for (int dIdx = 0; dIdx < _headDim; dIdx++)
+                        {
+                            pOut[off + dIdx] = pPre[off + dIdx] * sig;
+                        }
+                    }
+                }
+
+                if (state != null)
+                {
+                    state.AttnGatePre = attnGatePre;
+                    state.AttnOutPreGate = attnOutPreGate;
+                }
+                else
+                {
+                    attnGatePre.Dispose();
+                    attnOutPreGate.Dispose();
+                }
+            }
             else
             {
                 CausalAttentionKernel.Forward(
                     (float*)q.DataPointer, (float*)k.DataPointer, (float*)v.DataPointer,
                     (float*)attnOut.DataPointer, (float*)attnProbs.DataPointer,
-                    seqLen, _nHeadsQ, _nHeadsKv, _headDim);
+                    seqLen, _nHeadsQ, _nHeadsKv, _headDim, _slidingWindow);
             }
         }
         if (swDbg is not null) { tAttn = swDbg.ElapsedMilliseconds; swDbg.Restart(); }
@@ -536,11 +605,26 @@ public sealed unsafe class TransformerBlock : ITuneBlock
             attnLse?.Dispose();
         }
 
-        // 5. Output projection + Residual: x1 = x + OProj(attnOut)
+        // 5. Output projection + optional post_attention_norm + Residual
         var projOut = new Tensor<float>(seqLen, _hiddenDim);
         _oProj.Forward(_weights.AttnOutType, _weights.AttnOutWeight, _weights.AttnOutBias, attnOut, projOut, seqLen);
-        var x1 = TensorOps.Add(x, projOut);
-        projOut.Dispose();
+        Tensor<float> x1;
+        if (_weights.AttnPostNormWeight != null)
+        {
+            using var projPost = new Tensor<float>(seqLen, _hiddenDim);
+            using (var wPostAttn = Tensor<float>.FromSpan(new ReadOnlySpan<float>(_weights.AttnPostNormWeight, _hiddenDim), [_hiddenDim]))
+            {
+                ElementwiseKernels.RMSNorm(projOut, wPostAttn, projPost, _rmsNormEps);
+            }
+            x1 = TensorOps.Add(x, projPost);
+            if (state != null) state.AttnOutPreNorm = projOut;
+            else projOut.Dispose();
+        }
+        else
+        {
+            x1 = TensorOps.Add(x, projOut);
+            projOut.Dispose();
+        }
         if (state != null) state.X1 = x1;
         if (swDbg is not null) { tO = swDbg.ElapsedMilliseconds; swDbg.Restart(); }
 
@@ -612,8 +696,23 @@ public sealed unsafe class TransformerBlock : ITuneBlock
             }
         }
 
-        var output = TensorOps.Add(x1, downOut);
-        downOut.Dispose();
+        Tensor<float> output;
+        if (_weights.FfnPostNormWeight != null)
+        {
+            using var downPost = new Tensor<float>(seqLen, _hiddenDim);
+            using (var wPostFfn = Tensor<float>.FromSpan(new ReadOnlySpan<float>(_weights.FfnPostNormWeight, _hiddenDim), [_hiddenDim]))
+            {
+                ElementwiseKernels.RMSNorm(downOut, wPostFfn, downPost, _rmsNormEps);
+            }
+            output = TensorOps.Add(x1, downPost);
+            if (state != null) state.FfnOutPreNorm = downOut;
+            else downOut.Dispose();
+        }
+        else
+        {
+            output = TensorOps.Add(x1, downOut);
+            downOut.Dispose();
+        }
 
         if (swDbg is not null)
         {
@@ -673,9 +772,23 @@ public sealed unsafe class TransformerBlock : ITuneBlock
         // -------------------------------------------------------------
         // A. FFN Backward Pass
         // -------------------------------------------------------------
-        // Down projection backward: dHidden = dOutput * (W_down + DeltaW_down)
+        // Optional post_ffw_norm backward -> dDownIn
+        Tensor<float>? dDownPreOwned = null;
+        Tensor<float> dDownIn = dOutput;
+        if (_weights.FfnPostNormWeight != null)
+        {
+            dDownPreOwned = AutogradScratchWorkspace.Wrap(ws.HiddenScratchA, seqLen, _hiddenDim);
+            using (var wPostFfn = Tensor<float>.FromSpan(new ReadOnlySpan<float>(_weights.FfnPostNormWeight, _hiddenDim), [_hiddenDim]))
+            {
+                ElementwiseKernels.RMSNormBackward(dOutput, state.FfnOutPreNorm!, wPostFfn, dDownPreOwned, null, _rmsNormEps);
+            }
+            dDownIn = dDownPreOwned;
+        }
+
+        // Down projection backward: dHidden = dDownIn * (W_down + DeltaW_down)
         using var dHidden = AutogradScratchWorkspace.Wrap(ws.FfnScratchA, seqLen, _ffnDim);
-        _downProj.Backward(_weights.FfnDownType, _weights.FfnDownWeight, dOutput, state.Hidden!, dHidden);
+        _downProj.Backward(_weights.FfnDownType, _weights.FfnDownWeight, dDownIn, state.Hidden!, dHidden);
+        dDownPreOwned?.Dispose();
         if (swDbg is not null) { tDownBwd = swDbg.ElapsedMilliseconds; swDbg.Restart(); }
 
         // SwiGLU backward: dGate, dUp
@@ -718,12 +831,27 @@ public sealed unsafe class TransformerBlock : ITuneBlock
         int qDim = _nHeadsQ * _headDim;
         int kvDim = _nHeadsKv * _headDim;
 
-        // OProj backward: dAttnOut = dX1 * (W_o + DeltaW_o)
+        // Optional post_attention_norm backward -> dOProjIn
+        Tensor<float>? dProjPreOwned = null;
+        Tensor<float> dOProjIn = dX1;
+        if (_weights.AttnPostNormWeight != null)
+        {
+            dProjPreOwned = AutogradScratchWorkspace.Wrap(ws.HiddenScratchA, seqLen, _hiddenDim);
+            using (var wPostAttn = Tensor<float>.FromSpan(new ReadOnlySpan<float>(_weights.AttnPostNormWeight, _hiddenDim), [_hiddenDim]))
+            {
+                ElementwiseKernels.RMSNormBackward(dX1, state.AttnOutPreNorm!, wPostAttn, dProjPreOwned, null, _rmsNormEps);
+            }
+            dOProjIn = dProjPreOwned;
+        }
+
+        // OProj backward: dAttnOut = dOProjIn * (W_o + DeltaW_o)
         using var dAttnOut = AutogradScratchWorkspace.Wrap(ws.QDimScratchA, seqLen, qDim);
-        _oProj.Backward(_weights.AttnOutType, _weights.AttnOutWeight, dX1, state.AttnOut!, dAttnOut);
+        _oProj.Backward(_weights.AttnOutType, _weights.AttnOutWeight, dOProjIn, state.AttnOut!, dAttnOut);
+        dProjPreOwned?.Dispose();
         if (swDbg is not null) { tOBwd = swDbg.ElapsedMilliseconds; swDbg.Restart(); }
 
         Tensor<float>? dQGate = null;
+        Tensor<float>? dAttnGatePre = null;
         if (_weights.HasQGate)
         {
             dQGate = new Tensor<float>(seqLen, qDim);
@@ -740,6 +868,30 @@ public sealed unsafe class TransformerBlock : ITuneBlock
                 pDAttnOut[j] = dy * sig;
             }
         }
+        else if (_attnGateProj != null)
+        {
+            dAttnGatePre = new Tensor<float>(seqLen, _nHeadsQ);
+            float* pDAttnOut = (float*)dAttnOut.DataPointer;
+            float* pPre = (float*)state.AttnOutPreGate!.DataPointer;
+            float* pGate = (float*)state.AttnGatePre!.DataPointer;
+            float* pDGate = (float*)dAttnGatePre.DataPointer;
+            for (int t = 0; t < seqLen; t++)
+            {
+                for (int h = 0; h < _nHeadsQ; h++)
+                {
+                    float sig = 1.0f / (1.0f + MathF.Exp(-pGate[(long)t * _nHeadsQ + h]));
+                    long off = ((long)t * _nHeadsQ + h) * _headDim;
+                    float dot = 0f;
+                    for (int dIdx = 0; dIdx < _headDim; dIdx++)
+                    {
+                        float dy = pDAttnOut[off + dIdx];
+                        dot += dy * pPre[off + dIdx];
+                        pDAttnOut[off + dIdx] = dy * sig;
+                    }
+                    pDGate[(long)t * _nHeadsQ + h] = dot * sig * (1.0f - sig);
+                }
+            }
+        }
 
         // Causal Attention & RoPE backward -> dQ, dK, dV
         using var dQ = AutogradScratchWorkspace.Wrap(ws.QDimScratchB, seqLen, qDim);
@@ -748,6 +900,8 @@ public sealed unsafe class TransformerBlock : ITuneBlock
 
         bool canUseGpuAttn = _gpuEngine != null &&
                              !_weights.HasQGate &&
+                             _attnGateProj == null &&
+                             _slidingWindow <= 0 &&
                              _weights.AttnQNormWeight == null &&
                              _weights.AttnKNormWeight == null &&
                              _ropeDim == _headDim &&
@@ -770,7 +924,7 @@ public sealed unsafe class TransformerBlock : ITuneBlock
                 (float*)state.Q!.DataPointer, (float*)state.K!.DataPointer, (float*)state.V!.DataPointer,
                 (float*)state.AttnProbs!.DataPointer,
                 (float*)dQ.DataPointer, (float*)dK.DataPointer, (float*)dV.DataPointer,
-                seqLen, _nHeadsQ, _nHeadsKv, _headDim);
+                seqLen, _nHeadsQ, _nHeadsKv, _headDim, _slidingWindow);
 
             RoPEKernel.BackwardSequence(
                 (float*)dQ.DataPointer, (float*)dK.DataPointer,
@@ -855,6 +1009,13 @@ public sealed unsafe class TransformerBlock : ITuneBlock
             ElementwiseKernels.Add(dNorm1X, dNorm1X_V, dNorm1X);
         }
         dQFull?.Dispose();
+        if (_attnGateProj != null && dAttnGatePre != null)
+        {
+            using var dNorm1X_AttnGate = AutogradScratchWorkspace.Wrap(ws.HiddenScratchA, seqLen, _hiddenDim);
+            _attnGateProj.Backward(_weights.AttnGateType, _weights.AttnGateWeight, dAttnGatePre, state.Norm1X!, dNorm1X_AttnGate);
+            ElementwiseKernels.Add(dNorm1X, dNorm1X_AttnGate, dNorm1X);
+            dAttnGatePre.Dispose();
+        }
         if (swDbg is not null) { tQkvBwd = swDbg.ElapsedMilliseconds; swDbg.Restart(); }
 
         // RMSNorm1 backward -> dX_norm
@@ -880,7 +1041,9 @@ public sealed unsafe class TransformerBlock : ITuneBlock
     {
         var gpu = _gpuEngine;
         if (gpu == null) return false;
-        if (_hasFusedUnslicedQkv || _weights.HasQGate || _weights.AttnQNormWeight != null || _weights.AttnKNormWeight != null)
+        if (_hasFusedUnslicedQkv || _weights.HasQGate || _attnGateProj != null || _slidingWindow > 0 ||
+            _weights.AttnQNormWeight != null || _weights.AttnKNormWeight != null ||
+            _weights.AttnPostNormWeight != null || _weights.FfnPostNormWeight != null)
             return false;
         if (_ropeDim != _headDim || _ropeFreqs != null)
             return false;
@@ -1069,6 +1232,7 @@ public sealed unsafe class TransformerBlock : ITuneBlock
             _kProj.Dispose();
             _vProj.Dispose();
             _qkvProj?.Dispose();
+            _attnGateProj?.Dispose();
             _oProj.Dispose();
             _gateProj.Dispose();
             _upProj.Dispose();

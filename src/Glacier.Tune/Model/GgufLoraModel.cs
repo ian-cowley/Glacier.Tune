@@ -33,6 +33,7 @@ public sealed unsafe class GgufLoraModel : IDisposable
     private readonly Glacier.Tune.Gpu.GpuLoraEngine? _gpuEngine;
     private readonly List<TransformerBlock> _blocks = [];
     private readonly List<GdnBlock> _gdnBlocks = [];
+    private readonly List<Lfm3ShortConvBlock> _shortConvBlocks = [];
     private readonly List<ITuneBlock> _layerBlocks = [];
     private readonly List<Tensor<float>> _trainableParameters = [];
     private bool _disposed;
@@ -44,8 +45,9 @@ public sealed unsafe class GgufLoraModel : IDisposable
     public GpuTarget Target => _target;
     public IReadOnlyList<TransformerBlock> Blocks => _blocks;
     public IReadOnlyList<GdnBlock> GdnBlocks => _gdnBlocks;
+    public IReadOnlyList<Lfm3ShortConvBlock> ShortConvBlocks => _shortConvBlocks;
     public IReadOnlyList<Tensor<float>> TrainableParameters => _trainableParameters;
-    public bool IsHybrid => _gdnBlocks.Count > 0;
+    public bool IsHybrid => _gdnBlocks.Count > 0 || _shortConvBlocks.Count > 0;
     public bool IsGpuAccelerated => _gpuEngine != null;
 
     public int LayerCount => _weights.BlockCount;
@@ -169,6 +171,7 @@ public sealed unsafe class GgufLoraModel : IDisposable
             _layerBlocks.Clear();
             _blocks.Clear();
             _gdnBlocks.Clear();
+            _shortConvBlocks.Clear();
             _trainableParameters.Clear();
             throw;
         }
@@ -181,7 +184,6 @@ public sealed unsafe class GgufLoraModel : IDisposable
         if (weights.IsMoe) reasons.Add("MoE");
         if (weights.IsMla) reasons.Add("MLA");
         if (weights.IsDsa) reasons.Add("DSA");
-        if (weights.HasRopeFreqs) reasons.Add("custom-rope-freqs");
         if (weights.RopeDimensionCount > 0 && weights.HeadDim > 0 && weights.RopeDimensionCount < weights.HeadDim)
         {
             reasons.Add("partial-RoPE");
@@ -197,12 +199,12 @@ public sealed unsafe class GgufLoraModel : IDisposable
             }
             if (lw.IsGdn) reasons.Add("GDN");
             if (lw.HasQGate) reasons.Add("Q-Gate");
-            if (lw.QWeight == null || lw.KWeight == null || lw.VWeight == null) reasons.Add("fused-QKV");
-            if (lw.AttnQNormWeight != null || lw.AttnKNormWeight != null) reasons.Add("QK-Norm");
+            if (!lw.IsShortConv && (lw.QWeight == null || lw.KWeight == null || lw.VWeight == null)) reasons.Add("fused-QKV");
             if (lw.AttnSinksWeight != null) reasons.Add("Attn-Sinks");
             if (lw.HasFusedGateUp || lw.FfnGateWeight == null || lw.FfnUpWeight == null || lw.FfnDownWeight == null) reasons.Add("fused-or-missing-FFN");
-            if ((lw.HeadDim > 0 && weights.HeadDim > 0 && lw.HeadDim != weights.HeadDim) ||
-                (lw.HeadsKv > 0 && lw.HeadsKv != weights.HeadCountKv))
+            if (!lw.IsShortConv &&
+                ((lw.HeadDim > 0 && weights.HeadDim > 0 && lw.HeadDim != weights.HeadDim) ||
+                 (lw.HeadsKv > 0 && lw.HeadsKv != weights.HeadCountKv)))
             {
                 reasons.Add("heterogeneous-heads");
             }
@@ -294,11 +296,28 @@ public sealed unsafe class GgufLoraModel : IDisposable
                 _layerBlocks.Add(gdn);
                 _trainableParameters.AddRange(gdn.TrainableParameters);
             }
+            else if (lw.IsShortConv)
+            {
+                var sc = new Lfm3ShortConvBlock(
+                    layerIndex: l,
+                    weights: lw,
+                    modelWeights: _weights,
+                    config: _config,
+                    target: _target);
+
+                _shortConvBlocks.Add(sc);
+                _layerBlocks.Add(sc);
+                _trainableParameters.AddRange(sc.TrainableParameters);
+            }
             else
             {
                 int layerHeadDim = lw.HeadDim > 0 ? lw.HeadDim : defaultHeadDim;
                 int layerHeadsKv = lw.HeadsKv > 0 ? lw.HeadsKv : _weights.HeadCountKv;
                 int ropeDim = _weights.RopeDimensionCount > 0 ? Math.Min(_weights.RopeDimensionCount, layerHeadDim) : layerHeadDim;
+                bool useSwa = lw.IsSwa && _weights.SlidingWindow > 0;
+                float layerRopeFreqBase = useSwa ? _weights.RopeFreqBaseSwa : _weights.RopeFreqBase;
+                float* layerRopeFreqs = useSwa ? null : _weights.RopeFreqsWeight;
+                int layerSlidingWindow = useSwa ? _weights.SlidingWindow : 0;
 
                 var block = new TransformerBlock(
                     layerIndex: l,
@@ -308,12 +327,13 @@ public sealed unsafe class GgufLoraModel : IDisposable
                     nHeadsQ: _weights.HeadCount,
                     nHeadsKv: layerHeadsKv,
                     headDim: layerHeadDim,
-                    ropeFreqBase: _weights.RopeFreqBase,
+                    ropeFreqBase: layerRopeFreqBase,
                     rmsNormEps: _weights.RmsNormEps,
                     config: _config,
                     target: _target,
                     ropeDim: ropeDim,
-                    ropeFreqs: _weights.RopeFreqsWeight);
+                    ropeFreqs: layerRopeFreqs,
+                    slidingWindow: layerSlidingWindow);
 
                 _blocks.Add(block);
                 _layerBlocks.Add(block);
@@ -601,7 +621,7 @@ public sealed unsafe class GgufLoraModel : IDisposable
 
     private bool CanUseResidentGpuPipeline(int seqLen)
     {
-        if (_gpuEngine == null || _layerBlocks.Count == 0 || _gdnBlocks.Count > 0) return false;
+        if (_gpuEngine == null || _layerBlocks.Count == 0 || _gdnBlocks.Count > 0 || _shortConvBlocks.Count > 0) return false;
         if (_gpuEngine.LmHeadWeight == IntPtr.Zero || _gpuEngine.OutNormWeight == IntPtr.Zero) return false;
         if (!_gpuEngine.SupportsForwardGemm(_weights.OutType) || !_gpuEngine.SupportsBackwardGemm(_weights.OutType))
             return false;
@@ -933,6 +953,14 @@ public sealed unsafe class GgufLoraModel : IDisposable
                              (ssmInner * HiddenDim) +
                              ((long)HiddenDim * FfnDim * 3);
             }
+            else if (lw != null && lw.IsShortConv)
+            {
+                long lCache = _weights.ShortConvLCache > 0 ? _weights.ShortConvLCache : 7;
+                totalBase += ((long)HiddenDim * (3L * HiddenDim)) +
+                             ((long)HiddenDim * lCache) +
+                             ((long)HiddenDim * HiddenDim) +
+                             ((long)HiddenDim * FfnDim * 3);
+            }
             else
             {
                 int lHeadDim = lw != null && lw.HeadDim > 0 ? lw.HeadDim : defaultHeadDim;
@@ -940,9 +968,13 @@ public sealed unsafe class GgufLoraModel : IDisposable
                 long qDim = (long)_weights.HeadCount * lHeadDim;
                 long qProjOut = lw != null && lw.HasQGate ? 2 * qDim : qDim;
                 long kvDim = (long)lHeadsKv * lHeadDim;
+                long attnGateParams = lw != null && lw.AttnGateWeight != null && !lw.IsGdn
+                    ? (long)HiddenDim * (lw.AttnGateOutDim > 0 ? lw.AttnGateOutDim : _weights.HeadCount)
+                    : 0;
                 totalBase += ((long)HiddenDim * qProjOut) +
                              (qDim * HiddenDim) +
                              ((long)HiddenDim * kvDim * 2) +
+                             attnGateParams +
                              ((long)HiddenDim * FfnDim * 3);
             }
         }
@@ -1206,6 +1238,7 @@ public sealed unsafe class GgufLoraModel : IDisposable
             {
                 if (block is TransformerBlock tb) tb.UpdateAlpha(alpha);
                 else if (block is GdnBlock gb) gb.UpdateAlpha(alpha);
+                else if (block is Lfm3ShortConvBlock sc) sc.UpdateAlpha(alpha);
             }
         }
 
@@ -1216,11 +1249,11 @@ public sealed unsafe class GgufLoraModel : IDisposable
     {
         needsTranspose = false;
         var parts = name.Split('.');
-        if (parts.Length >= 5 && parts[0] == "blk" && int.TryParse(parts[1], out int layerIdx) && layerIdx >= 0 && layerIdx < _layerBlocks.Count)
+        if (parts.Length >= 5 && parts[0] == "blk" && parts[^1] == "weight" && int.TryParse(parts[1], out int layerIdx) && layerIdx >= 0 && layerIdx < _layerBlocks.Count)
         {
             var block = _layerBlocks[layerIdx];
-            string proj = parts[2];
-            string matrix = parts[3];
+            string matrix = parts[^2];
+            string proj = parts.Length == 5 ? parts[2] : string.Join('.', parts, 2, parts.Length - 4);
 
             LoraAdapter? adapter = block.FindAdapter(proj);
             if (adapter != null && adapter.IsEnabled)
@@ -1261,6 +1294,7 @@ public sealed unsafe class GgufLoraModel : IDisposable
             _layerBlocks.Clear();
             _blocks.Clear();
             _gdnBlocks.Clear();
+            _shortConvBlocks.Clear();
             _trainableParameters.Clear();
             _gguf.Dispose();
         }

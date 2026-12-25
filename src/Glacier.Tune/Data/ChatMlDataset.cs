@@ -71,6 +71,16 @@ public sealed class ChatMlDataset
         var inputIds = new List<int>(maxSeqLength);
         var labels = new List<int>(maxSeqLength);
 
+        string trimmedTemplate = tokenizer.ChatTemplate.TrimStart();
+        bool prependTemplateBos = tokenizer.BosTokenId >= 0 &&
+            (trimmedTemplate.StartsWith("{{- bos_token", StringComparison.Ordinal) ||
+             trimmedTemplate.StartsWith("{{ bos_token", StringComparison.Ordinal));
+        if (prependTemplateBos && inputIds.Count < maxSeqLength)
+        {
+            inputIds.Add(tokenizer.BosTokenId);
+            labels.Add(IgnoreIndex);
+        }
+
         foreach (var msg in conv.Messages)
         {
             bool isAssistant = msg.Role.Equals("assistant", StringComparison.OrdinalIgnoreCase);
