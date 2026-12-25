@@ -34,6 +34,7 @@ public sealed unsafe class GgufLoraModel : IDisposable
     private readonly List<TransformerBlock> _blocks = [];
     private readonly List<GdnBlock> _gdnBlocks = [];
     private readonly List<Lfm3ShortConvBlock> _shortConvBlocks = [];
+    private readonly List<Gemma4DenseBlock> _gemma4Blocks = [];
     private readonly List<ITuneBlock> _layerBlocks = [];
     private readonly List<Tensor<float>> _trainableParameters = [];
     private bool _disposed;
@@ -46,6 +47,7 @@ public sealed unsafe class GgufLoraModel : IDisposable
     public IReadOnlyList<TransformerBlock> Blocks => _blocks;
     public IReadOnlyList<GdnBlock> GdnBlocks => _gdnBlocks;
     public IReadOnlyList<Lfm3ShortConvBlock> ShortConvBlocks => _shortConvBlocks;
+    public IReadOnlyList<Gemma4DenseBlock> Gemma4Blocks => _gemma4Blocks;
     public IReadOnlyList<Tensor<float>> TrainableParameters => _trainableParameters;
     public bool IsHybrid => _gdnBlocks.Count > 0 || _shortConvBlocks.Count > 0;
     public bool IsGpuAccelerated => _gpuEngine != null;
@@ -172,6 +174,7 @@ public sealed unsafe class GgufLoraModel : IDisposable
             _blocks.Clear();
             _gdnBlocks.Clear();
             _shortConvBlocks.Clear();
+            _gemma4Blocks.Clear();
             _trainableParameters.Clear();
             throw;
         }
@@ -180,11 +183,13 @@ public sealed unsafe class GgufLoraModel : IDisposable
     private static bool SupportsGpuEngine(ModelWeights weights, out string unsupportedReason)
     {
         var reasons = new List<string>();
+        bool isGemma4Dense = weights.ArchitectureFamily == UniversalArchitecture.Gemma4 && !weights.IsMoe;
+
         if (weights.IsHybridSsm) reasons.Add("hybrid-SSM");
         if (weights.IsMoe) reasons.Add("MoE");
         if (weights.IsMla) reasons.Add("MLA");
         if (weights.IsDsa) reasons.Add("DSA");
-        if (weights.RopeDimensionCount > 0 && weights.HeadDim > 0 && weights.RopeDimensionCount < weights.HeadDim)
+        if (!isGemma4Dense && weights.RopeDimensionCount > 0 && weights.HeadDim > 0 && weights.RopeDimensionCount < weights.HeadDim)
         {
             reasons.Add("partial-RoPE");
         }
@@ -199,10 +204,11 @@ public sealed unsafe class GgufLoraModel : IDisposable
             }
             if (lw.IsGdn) reasons.Add("GDN");
             if (lw.HasQGate) reasons.Add("Q-Gate");
-            if (!lw.IsShortConv && (lw.QWeight == null || lw.KWeight == null || lw.VWeight == null)) reasons.Add("fused-QKV");
+            if (!lw.IsShortConv && !isGemma4Dense && (lw.QWeight == null || lw.KWeight == null || lw.VWeight == null)) reasons.Add("fused-QKV");
+            if (isGemma4Dense && lw.QWeight == null) reasons.Add("missing-Q");
             if (lw.AttnSinksWeight != null) reasons.Add("Attn-Sinks");
             if (lw.HasFusedGateUp || lw.FfnGateWeight == null || lw.FfnUpWeight == null || lw.FfnDownWeight == null) reasons.Add("fused-or-missing-FFN");
-            if (!lw.IsShortConv &&
+            if (!lw.IsShortConv && !isGemma4Dense &&
                 ((lw.HeadDim > 0 && weights.HeadDim > 0 && lw.HeadDim != weights.HeadDim) ||
                  (lw.HeadsKv > 0 && lw.HeadsKv != weights.HeadCountKv)))
             {
@@ -210,7 +216,7 @@ public sealed unsafe class GgufLoraModel : IDisposable
             }
             if (lw.HasHyperConnections) reasons.Add("hyper-connections");
             if (lw.IsQsa) reasons.Add("QSA");
-            if (lw.HasPle) reasons.Add("PLE");
+            if (!isGemma4Dense && lw.HasPle) reasons.Add("PLE");
 
             if (reasons.Count > 0)
             {
@@ -275,6 +281,7 @@ public sealed unsafe class GgufLoraModel : IDisposable
 
     private void InitializeBlocks()
     {
+        bool isGemma4Dense = _weights.ArchitectureFamily == UniversalArchitecture.Gemma4 && !_weights.IsMoe;
         int defaultHeadDim = _weights.HeadDim > 0
             ? _weights.HeadDim
             : (_weights.HeadCount > 0 ? _weights.EmbeddingLength / _weights.HeadCount : 128);
@@ -283,7 +290,20 @@ public sealed unsafe class GgufLoraModel : IDisposable
         {
             var lw = _weights.Layers[l] ?? throw new InvalidDataException($"Missing layer weights for block {l}.");
 
-            if (lw.IsGdn)
+            if (isGemma4Dense)
+            {
+                var g4 = new Gemma4DenseBlock(
+                    layerIndex: l,
+                    weights: lw,
+                    modelWeights: _weights,
+                    config: _config,
+                    target: _target);
+
+                _gemma4Blocks.Add(g4);
+                _layerBlocks.Add(g4);
+                _trainableParameters.AddRange(g4.TrainableParameters);
+            }
+            else if (lw.IsGdn)
             {
                 var gdn = new GdnBlock(
                     layerIndex: l,
@@ -340,6 +360,155 @@ public sealed unsafe class GgufLoraModel : IDisposable
                 _trainableParameters.AddRange(block.TrainableParameters);
             }
         }
+
+        if (_gemma4Blocks.Count > 0)
+        {
+            for (int l = 0; l < _gemma4Blocks.Count; l++)
+            {
+                int src = _gemma4Blocks[l].SharedKvSourceLayerIndex;
+                if (src >= 0 && src < _gemma4Blocks.Count)
+                {
+                    _gemma4Blocks[src].IsSharedKvProvider = true;
+                }
+            }
+        }
+    }
+
+    private float ResolveEmbeddingScale()
+    {
+        if (_weights.EmbeddingScale > 0f) return _weights.EmbeddingScale;
+        if (_weights.ArchitectureFamily == UniversalArchitecture.Gemma4) return MathF.Sqrt(HiddenDim);
+        return 1.0f;
+    }
+
+    private void ExtractScaledEmbeddings(ReadOnlySpan<int> inputTokens, Tensor<float> dst)
+    {
+        float* pX0 = (float*)dst.DataPointer;
+        float embScale = ResolveEmbeddingScale();
+        int seqLen = inputTokens.Length;
+        for (int t = 0; t < seqLen; t++)
+        {
+            float* row = pX0 + (long)t * HiddenDim;
+            QuantKernels.ExtractEmbedding(_weights.EmbdType, _weights.EmbdWeight, inputTokens[t], row, HiddenDim);
+            if (embScale != 1.0f)
+            {
+                for (int d = 0; d < HiddenDim; d++) row[d] *= embScale;
+            }
+        }
+    }
+
+    private Tensor<float>[]? ComputeDirectPleInputs(ReadOnlySpan<int> inputTokens, Tensor<float> x0)
+    {
+        if (!_weights.HasDirectPle || _weights.PerLayerModelProjWeight == null || _gemma4Blocks.Count == 0)
+            return null;
+
+        int seqLen = inputTokens.Length;
+        int pleDim = _weights.EmbeddingLengthPerLayerInput;
+        int totalPleDim = _weights.BlockCount * pleDim;
+        float invSqrtDModel = 1.0f / MathF.Sqrt(HiddenDim);
+        float sqrtPle = MathF.Sqrt(pleDim);
+        const float invSqrt2 = 0.7071067811865475f;
+
+        using var projAll = new Tensor<float>(seqLen, totalPleDim);
+        QuantKernels.MatMulBatch(
+            _weights.PerLayerModelProjType,
+            _weights.PerLayerModelProjWeight,
+            (float*)x0.DataPointer,
+            (float*)projAll.DataPointer,
+            HiddenDim,
+            totalPleDim,
+            seqLen);
+
+        Tensor<float>? tokAll = null;
+        if (_weights.PerLayerTokenEmbdWeight != null)
+        {
+            tokAll = new Tensor<float>(seqLen, totalPleDim);
+            float* pTokAll = (float*)tokAll.DataPointer;
+            for (int t = 0; t < seqLen; t++)
+            {
+                float* row = pTokAll + (long)t * totalPleDim;
+                QuantKernels.ExtractEmbedding(_weights.PerLayerTokenEmbdType, _weights.PerLayerTokenEmbdWeight, inputTokens[t], row, totalPleDim);
+                for (int p = 0; p < totalPleDim; p++) row[p] *= sqrtPle;
+            }
+        }
+
+        var perLayer = new Tensor<float>[_weights.BlockCount];
+        try
+        {
+            float* pProjAll = (float*)projAll.DataPointer;
+            float* pTokAll = tokAll != null ? (float*)tokAll.DataPointer : null;
+            float* wProjNorm = _weights.PerLayerProjNormWeight;
+
+            for (int l = 0; l < _weights.BlockCount; l++)
+            {
+                var layerPle = new Tensor<float>(seqLen, pleDim);
+                perLayer[l] = layerPle;
+                float* pDst = (float*)layerPle.DataPointer;
+
+                for (int t = 0; t < seqLen; t++)
+                {
+                    float* projSlice = pProjAll + (long)t * totalPleDim + (long)l * pleDim;
+                    float* dstRow = pDst + (long)t * pleDim;
+
+                    for (int p = 0; p < pleDim; p++)
+                    {
+                        dstRow[p] = projSlice[p] * invSqrtDModel;
+                    }
+
+                    if (wProjNorm != null)
+                    {
+                        QuantKernels.RMSNorm(dstRow, wProjNorm, dstRow, pleDim, _weights.RmsNormEps);
+                    }
+
+                    if (pTokAll != null)
+                    {
+                        float* tokSlice = pTokAll + (long)t * totalPleDim + (long)l * pleDim;
+                        for (int p = 0; p < pleDim; p++)
+                        {
+                            dstRow[p] = (tokSlice[p] + dstRow[p]) * invSqrt2;
+                        }
+                    }
+                }
+            }
+
+            return perLayer;
+        }
+        catch
+        {
+            for (int l = 0; l < perLayer.Length; l++) perLayer[l]?.Dispose();
+            throw;
+        }
+        finally
+        {
+            tokAll?.Dispose();
+        }
+    }
+
+    private void BindGemma4Context(Tensor<float>[]? pleInputs, Gemma4SharedKvContext? sharedKv)
+    {
+        for (int l = 0; l < _gemma4Blocks.Count; l++)
+        {
+            _gemma4Blocks[l].CurrentPleInput = pleInputs != null && l < pleInputs.Length ? pleInputs[l] : null;
+            _gemma4Blocks[l].CurrentSharedKv = sharedKv;
+        }
+    }
+
+    private static void DisposePleInputs(Tensor<float>[]? pleInputs)
+    {
+        if (pleInputs == null) return;
+        for (int l = 0; l < pleInputs.Length; l++) pleInputs[l]?.Dispose();
+    }
+
+    private static void ApplyFinalSoftcapInPlace(Tensor<float> logits, float softcap)
+    {
+        if (softcap <= 0f) return;
+        float* p = (float*)logits.DataPointer;
+        int n = checked((int)logits.ElementCount);
+        float invCap = 1.0f / softcap;
+        for (int i = 0; i < n; i++)
+        {
+            p[i] = softcap * MathF.Tanh(p[i] * invCap);
+        }
     }
 
     /// <summary>
@@ -366,17 +535,24 @@ public sealed unsafe class GgufLoraModel : IDisposable
         }
 
         var currentX = new Tensor<float>(seqLen, HiddenDim);
-        float* pX0 = (float*)currentX.DataPointer;
-        for (int t = 0; t < seqLen; t++)
-        {
-            QuantKernels.ExtractEmbedding(_weights.EmbdType, _weights.EmbdWeight, inputTokens[t], pX0 + (long)t * HiddenDim, HiddenDim);
-        }
+        ExtractScaledEmbeddings(inputTokens, currentX);
 
-        for (int l = 0; l < _layerBlocks.Count; l++)
+        Tensor<float>[]? pleInputs = ComputeDirectPleInputs(inputTokens, currentX);
+        using var sharedKv = _gemma4Blocks.Count > 0 ? new Gemma4SharedKvContext() : null;
+        BindGemma4Context(pleInputs, sharedKv);
+        try
         {
-            var nextX = _layerBlocks[l].Forward(currentX, seqLen, saveActivations: false, out _);
-            currentX.Dispose();
-            currentX = nextX;
+            for (int l = 0; l < _layerBlocks.Count; l++)
+            {
+                var nextX = _layerBlocks[l].Forward(currentX, seqLen, saveActivations: false, out _);
+                currentX.Dispose();
+                currentX = nextX;
+            }
+        }
+        finally
+        {
+            BindGemma4Context(null, null);
+            DisposePleInputs(pleInputs);
         }
 
         using var finalNormOut = new Tensor<float>(seqLen, HiddenDim);
@@ -410,6 +586,7 @@ public sealed unsafe class GgufLoraModel : IDisposable
                 seqLen);
         }
 
+        ApplyFinalSoftcapInPlace(logits, _weights.FinalLogitSoftcapping);
         return logits;
     }
 
@@ -438,17 +615,24 @@ public sealed unsafe class GgufLoraModel : IDisposable
         }
 
         var currentX = new Tensor<float>(seqLen, HiddenDim);
-        float* pX0 = (float*)currentX.DataPointer;
-        for (int t = 0; t < seqLen; t++)
-        {
-            QuantKernels.ExtractEmbedding(_weights.EmbdType, _weights.EmbdWeight, inputTokens[t], pX0 + (long)t * HiddenDim, HiddenDim);
-        }
+        ExtractScaledEmbeddings(inputTokens, currentX);
 
-        for (int l = 0; l < _layerBlocks.Count; l++)
+        Tensor<float>[]? pleInputs = ComputeDirectPleInputs(inputTokens, currentX);
+        using var sharedKv = _gemma4Blocks.Count > 0 ? new Gemma4SharedKvContext() : null;
+        BindGemma4Context(pleInputs, sharedKv);
+        try
         {
-            var nextX = _layerBlocks[l].Forward(currentX, seqLen, saveActivations: false, out _);
-            currentX.Dispose();
-            currentX = nextX;
+            for (int l = 0; l < _layerBlocks.Count; l++)
+            {
+                var nextX = _layerBlocks[l].Forward(currentX, seqLen, saveActivations: false, out _);
+                currentX.Dispose();
+                currentX = nextX;
+            }
+        }
+        finally
+        {
+            BindGemma4Context(null, null);
+            DisposePleInputs(pleInputs);
         }
 
         using var lastHidden = new Tensor<float>(1, HiddenDim);
@@ -486,6 +670,7 @@ public sealed unsafe class GgufLoraModel : IDisposable
                 1);
         }
 
+        ApplyFinalSoftcapInPlace(logits, _weights.FinalLogitSoftcapping);
         return logits;
     }
 
@@ -530,17 +715,24 @@ public sealed unsafe class GgufLoraModel : IDisposable
         }
 
         var currentX = new Tensor<float>(seqLen, HiddenDim);
-        float* pX0 = (float*)currentX.DataPointer;
-        for (int t = 0; t < seqLen; t++)
-        {
-            QuantKernels.ExtractEmbedding(_weights.EmbdType, _weights.EmbdWeight, inputTokens[t], pX0 + (long)t * HiddenDim, HiddenDim);
-        }
+        ExtractScaledEmbeddings(inputTokens, currentX);
 
-        for (int l = 0; l < _layerBlocks.Count; l++)
+        Tensor<float>[]? pleInputs = ComputeDirectPleInputs(inputTokens, currentX);
+        using var sharedKv = _gemma4Blocks.Count > 0 ? new Gemma4SharedKvContext() : null;
+        BindGemma4Context(pleInputs, sharedKv);
+        try
         {
-            var nextX = _layerBlocks[l].Forward(currentX, seqLen, saveActivations: false, out _);
-            currentX.Dispose();
-            currentX = nextX;
+            for (int l = 0; l < _layerBlocks.Count; l++)
+            {
+                var nextX = _layerBlocks[l].Forward(currentX, seqLen, saveActivations: false, out _);
+                currentX.Dispose();
+                currentX = nextX;
+            }
+        }
+        finally
+        {
+            BindGemma4Context(null, null);
+            DisposePleInputs(pleInputs);
         }
 
         using var finalNormOut = new Tensor<float>(seqLen, HiddenDim);
@@ -559,7 +751,8 @@ public sealed unsafe class GgufLoraModel : IDisposable
             HiddenDim,
             VocabSize,
             out validTokenCount,
-            _gpuEngine);
+            _gpuEngine,
+            logitSoftcap: _weights.FinalLogitSoftcapping);
     }
 
     private float EvaluateLossResident(
@@ -621,7 +814,7 @@ public sealed unsafe class GgufLoraModel : IDisposable
 
     private bool CanUseResidentGpuPipeline(int seqLen)
     {
-        if (_gpuEngine == null || _layerBlocks.Count == 0 || _gdnBlocks.Count > 0 || _shortConvBlocks.Count > 0) return false;
+        if (_gpuEngine == null || _layerBlocks.Count == 0 || _gdnBlocks.Count > 0 || _shortConvBlocks.Count > 0 || _gemma4Blocks.Count > 0 || _weights.FinalLogitSoftcapping > 0f) return false;
         if (_gpuEngine.LmHeadWeight == IntPtr.Zero || _gpuEngine.OutNormWeight == IntPtr.Zero) return false;
         if (!_gpuEngine.SupportsForwardGemm(_weights.OutType) || !_gpuEngine.SupportsBackwardGemm(_weights.OutType))
             return false;
@@ -687,114 +880,128 @@ public sealed unsafe class GgufLoraModel : IDisposable
 
         // 1. Embedding lookup -> X0 [seqLen, hiddenDim]
         var x0 = new Tensor<float>(seqLen, HiddenDim);
-        float* pX0 = (float*)x0.DataPointer;
-        for (int t = 0; t < seqLen; t++)
-        {
-            int token = inputTokens[t];
-            float* dest = pX0 + (long)t * HiddenDim;
-            QuantKernels.ExtractEmbedding(_weights.EmbdType, _weights.EmbdWeight, token, dest, HiddenDim);
-        }
+        ExtractScaledEmbeddings(inputTokens, x0);
+
+        Tensor<float>[]? pleInputs = ComputeDirectPleInputs(inputTokens, x0);
+        using var sharedKv = _gemma4Blocks.Count > 0 ? new Gemma4SharedKvContext() : null;
+        BindGemma4Context(pleInputs, sharedKv);
 
         // 2. Forward pass through all layers
         var swFwd = Stopwatch.StartNew();
         var layerInputs = new Tensor<float>[LayerCount];
         var layerStates = new IDisposable?[LayerCount];
         Tensor<float> currentX = x0;
+        Tensor<float>? xFinalLayer = null;
+        Tensor<float>? currentDX = null;
 
-        for (int l = 0; l < LayerCount; l++)
+        try
         {
-            layerInputs[l] = currentX;
-            currentX = _layerBlocks[l].Forward(currentX, seqLen, saveActivations: !checkpointActivations, out layerStates[l]);
-        }
-        swFwd.Stop();
-
-        Tensor<float> xFinalLayer = currentX;
-
-        // 3. Final Output RMSNorm: normOut = RMSNorm(xFinalLayer, out_norm)
-        using var finalNormOut = new Tensor<float>(seqLen, HiddenDim);
-        using (var wFinalNorm = Tensor<float>.FromSpan(new ReadOnlySpan<float>(_weights.OutNormWeight, HiddenDim), [HiddenDim]))
-        {
-            ElementwiseKernels.RMSNorm(xFinalLayer, wFinalNorm, finalNormOut, _weights.RmsNormEps);
-        }
-
-        // 4. Fused Cross-Entropy Loss & Output Gradient (dXFinalNorm)
-        var swLoss = Stopwatch.StartNew();
-        using var dFinalNormOut = new Tensor<float>(seqLen, HiddenDim);
-        float loss = FusedCrossEntropyLoss.ComputeLossAndGradients(
-            (float*)finalNormOut.DataPointer,
-            inputTokens,
-            targetTokens,
-            _weights.OutType,
-            _weights.OutWeight,
-            (float*)dFinalNormOut.DataPointer,
-            seqLen,
-            HiddenDim,
-            VocabSize,
-            _gpuEngine);
-        swLoss.Stop();
-
-        if (lossScale != 1.0f)
-        {
-            var gradSpan = dFinalNormOut.AsSpan();
-            for (int i = 0; i < gradSpan.Length; i++)
+            for (int l = 0; l < LayerCount; l++)
             {
-                gradSpan[i] *= lossScale;
+                layerInputs[l] = currentX;
+                currentX = _layerBlocks[l].Forward(currentX, seqLen, saveActivations: !checkpointActivations, out layerStates[l]);
             }
-        }
+            swFwd.Stop();
 
-        // 5. Final Output RMSNorm Backward -> dXFinalLayer
-        using var dXFinalLayer = new Tensor<float>(seqLen, HiddenDim);
-        using (var wFinalNorm = Tensor<float>.FromSpan(new ReadOnlySpan<float>(_weights.OutNormWeight, HiddenDim), [HiddenDim]))
-        {
-            ElementwiseKernels.RMSNormBackward(dFinalNormOut, xFinalLayer, wFinalNorm, dXFinalLayer, null, _weights.RmsNormEps);
-        }
+            xFinalLayer = currentX;
 
-        // 6. Reverse-Mode Backpropagation
-        var swRecompute = new Stopwatch();
-        var swBwd = new Stopwatch();
-        Tensor<float> currentDX = dXFinalLayer;
-
-        for (int l = LayerCount - 1; l >= 0; l--)
-        {
-            var xIn = layerInputs[l];
-            IDisposable state;
-
-            if (checkpointActivations)
+            // 3. Final Output RMSNorm: normOut = RMSNorm(xFinalLayer, out_norm)
+            using var finalNormOut = new Tensor<float>(seqLen, HiddenDim);
+            using (var wFinalNorm = Tensor<float>.FromSpan(new ReadOnlySpan<float>(_weights.OutNormWeight, HiddenDim), [HiddenDim]))
             {
-                swRecompute.Start();
-                using var recomputedOut = _layerBlocks[l].Forward(xIn, seqLen, saveActivations: true, out var st);
-                swRecompute.Stop();
-                state = st!;
-            }
-            else
-            {
-                state = layerStates[l]!;
+                ElementwiseKernels.RMSNorm(xFinalLayer, wFinalNorm, finalNormOut, _weights.RmsNormEps);
             }
 
-            // Backpropagate through layer l, updating adapters and computing dXIn
-            swBwd.Start();
-            var dXPrev = _layerBlocks[l].Backward(currentDX, state, xIn, seqLen);
-            swBwd.Stop();
-            state.Dispose();
+            // 4. Fused Cross-Entropy Loss & Output Gradient (dXFinalNorm)
+            var swLoss = Stopwatch.StartNew();
+            using var dFinalNormOut = new Tensor<float>(seqLen, HiddenDim);
+            float loss = FusedCrossEntropyLoss.ComputeLossAndGradients(
+                (float*)finalNormOut.DataPointer,
+                inputTokens,
+                targetTokens,
+                _weights.OutType,
+                _weights.OutWeight,
+                (float*)dFinalNormOut.DataPointer,
+                seqLen,
+                HiddenDim,
+                VocabSize,
+                _gpuEngine,
+                logitSoftcap: _weights.FinalLogitSoftcapping);
+            swLoss.Stop();
+
+            if (lossScale != 1.0f)
+            {
+                var gradSpan = dFinalNormOut.AsSpan();
+                for (int i = 0; i < gradSpan.Length; i++)
+                {
+                    gradSpan[i] *= lossScale;
+                }
+            }
+
+            // 5. Final Output RMSNorm Backward -> dXFinalLayer
+            using var dXFinalLayer = new Tensor<float>(seqLen, HiddenDim);
+            using (var wFinalNorm = Tensor<float>.FromSpan(new ReadOnlySpan<float>(_weights.OutNormWeight, HiddenDim), [HiddenDim]))
+            {
+                ElementwiseKernels.RMSNormBackward(dFinalNormOut, xFinalLayer, wFinalNorm, dXFinalLayer, null, _weights.RmsNormEps);
+            }
+
+            // 6. Reverse-Mode Backpropagation
+            var swRecompute = new Stopwatch();
+            var swBwd = new Stopwatch();
+            currentDX = dXFinalLayer;
+
+            for (int l = LayerCount - 1; l >= 0; l--)
+            {
+                var xIn = layerInputs[l];
+                IDisposable state;
+
+                if (checkpointActivations)
+                {
+                    swRecompute.Start();
+                    using var recomputedOut = _layerBlocks[l].Forward(xIn, seqLen, saveActivations: true, out var st);
+                    swRecompute.Stop();
+                    state = st!;
+                }
+                else
+                {
+                    state = layerStates[l]!;
+                    layerStates[l] = null;
+                }
+
+                // Backpropagate through layer l, updating adapters and computing dXIn
+                swBwd.Start();
+                var dXPrev = _layerBlocks[l].Backward(currentDX, state, xIn, seqLen);
+                swBwd.Stop();
+                state.Dispose();
+
+                if (!ReferenceEquals(currentDX, dXFinalLayer))
+                {
+                    currentDX.Dispose();
+                }
+                currentDX = dXPrev;
+            }
+
+            GlacierDiagnostics.LogDebug($"[PROFILE] Fwd: {swFwd.ElapsedMilliseconds} ms | Loss: {swLoss.ElapsedMilliseconds} ms | Recompute: {(checkpointActivations ? swRecompute.ElapsedMilliseconds : 0)} ms | Bwd: {swBwd.ElapsedMilliseconds} ms");
 
             if (!ReferenceEquals(currentDX, dXFinalLayer))
             {
-                currentDX.Dispose();
+                currentDX?.Dispose();
+                currentDX = null;
             }
-            currentDX = dXPrev;
+
+            return loss;
         }
-
-        GlacierDiagnostics.LogDebug($"[PROFILE] Fwd: {swFwd.ElapsedMilliseconds} ms | Loss: {swLoss.ElapsedMilliseconds} ms | Recompute: {(checkpointActivations ? swRecompute.ElapsedMilliseconds : 0)} ms | Bwd: {swBwd.ElapsedMilliseconds} ms");
-
-        // Cleanup activation checkpoints
-        for (int l = 0; l < LayerCount; l++)
+        finally
         {
-            layerInputs[l].Dispose();
+            BindGemma4Context(null, null);
+            DisposePleInputs(pleInputs);
+            for (int l = 0; l < LayerCount; l++)
+            {
+                layerStates[l]?.Dispose();
+                layerInputs[l]?.Dispose();
+            }
+            xFinalLayer?.Dispose();
         }
-        xFinalLayer.Dispose();
-        currentDX.Dispose();
-
-        return loss;
     }
 
     private float ForwardLossAndBackwardResident(
@@ -971,10 +1178,17 @@ public sealed unsafe class GgufLoraModel : IDisposable
                 long attnGateParams = lw != null && lw.AttnGateWeight != null && !lw.IsGdn
                     ? (long)HiddenDim * (lw.AttnGateOutDim > 0 ? lw.AttnGateOutDim : _weights.HeadCount)
                     : 0;
+                long kvParams = 0;
+                if (lw == null || lw.KWeight != null) kvParams += (long)HiddenDim * kvDim;
+                if (lw == null || lw.VWeight != null) kvParams += (long)HiddenDim * kvDim;
+                long pleParams = (lw != null && _weights.HasDirectPle && lw.PleInpGateWeight != null && lw.PleProjWeight != null)
+                    ? (long)HiddenDim * _weights.EmbeddingLengthPerLayerInput * 2
+                    : 0;
                 totalBase += ((long)HiddenDim * qProjOut) +
                              (qDim * HiddenDim) +
-                             ((long)HiddenDim * kvDim * 2) +
+                             kvParams +
                              attnGateParams +
+                             pleParams +
                              ((long)HiddenDim * FfnDim * 3);
             }
         }
@@ -1239,6 +1453,7 @@ public sealed unsafe class GgufLoraModel : IDisposable
                 if (block is TransformerBlock tb) tb.UpdateAlpha(alpha);
                 else if (block is GdnBlock gb) gb.UpdateAlpha(alpha);
                 else if (block is Lfm3ShortConvBlock sc) sc.UpdateAlpha(alpha);
+                else if (block is Gemma4DenseBlock g4) g4.UpdateAlpha(alpha);
             }
         }
 
@@ -1295,6 +1510,7 @@ public sealed unsafe class GgufLoraModel : IDisposable
             _blocks.Clear();
             _gdnBlocks.Clear();
             _shortConvBlocks.Clear();
+            _gemma4Blocks.Clear();
             _trainableParameters.Clear();
             _gguf.Dispose();
         }

@@ -1195,6 +1195,8 @@ public static unsafe class GgufMerger
             "ssm_out" or "out_proj" => "ssm_out",
             "shortconv.in_proj" or "in_proj" or "shortconv_in_proj" => "shortconv.in_proj",
             "shortconv.out_proj" or "shortconv_out_proj" => "shortconv.out_proj",
+            "inp_gate" or "ple_inp_gate" => "inp_gate",
+            "proj" or "ple_proj" => "proj",
             _ => null
         };
     }

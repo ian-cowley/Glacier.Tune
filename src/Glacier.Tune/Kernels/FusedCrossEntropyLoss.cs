@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
@@ -30,8 +31,9 @@ public static unsafe class FusedCrossEntropyLoss
         int seqLen,
         int hiddenDim,
         int vocabSize,
-        Glacier.Tune.Gpu.GpuLoraEngine? gpuEngine = null)
-        => ComputeLoss(finalHidden, targetTokens, lmHeadType, lmHeadWeight, seqLen, hiddenDim, vocabSize, out _, gpuEngine);
+        Glacier.Tune.Gpu.GpuLoraEngine? gpuEngine = null,
+        float logitSoftcap = 0.0f)
+        => ComputeLoss(finalHidden, targetTokens, lmHeadType, lmHeadWeight, seqLen, hiddenDim, vocabSize, out _, gpuEngine, logitSoftcap);
 
     /// <summary>
     /// Computes forward-only online streaming Cross-Entropy loss without allocating or mutating gradient buffers,
@@ -46,7 +48,8 @@ public static unsafe class FusedCrossEntropyLoss
         int hiddenDim,
         int vocabSize,
         out int validTokenCount,
-        Glacier.Tune.Gpu.GpuLoraEngine? gpuEngine = null)
+        Glacier.Tune.Gpu.GpuLoraEngine? gpuEngine = null,
+        float logitSoftcap = 0.0f)
     {
         ArgumentNullException.ThrowIfNull(targetTokens);
         if (seqLen <= 0 || hiddenDim <= 0 || vocabSize <= 0)
@@ -61,7 +64,7 @@ public static unsafe class FusedCrossEntropyLoss
                          gpu.SupportsForwardGemm(lmHeadType);
 
 #if GLACIER_TENSOR_LOCAL
-        if (!canUseGpu && lmHeadType == GgufType.F32)
+        if (!canUseGpu && lmHeadType == GgufType.F32 && logitSoftcap <= 0.0f)
         {
             return Glacier.Tensor.Losses.FusedCrossEntropyLoss.ComputeLoss(
                 finalHidden,
@@ -104,7 +107,7 @@ public static unsafe class FusedCrossEntropyLoss
                 Buffer.MemoryCopy(src, dst, rowCopyBytes, rowCopyBytes);
             }
 
-            if (canUseGpu)
+            if (canUseGpu && logitSoftcap <= 0.0f)
             {
                 return gpu!.ComputeTiledLmHeadLoss(
                     lmHeadType,
@@ -136,13 +139,32 @@ public static unsafe class FusedCrossEntropyLoss
                     targetLogits[i] = 0.0f;
                 }
 
+                bool useGpuTiles = canUseGpu && logitSoftcap > 0.0f;
+                float invCap = logitSoftcap > 0.0f ? 1.0f / logitSoftcap : 0.0f;
+
                 for (int tile = 0; tile < numTiles; tile++)
                 {
                     int vStart = tile * actualTileSize;
                     int vCount = Math.Min(actualTileSize, vocabSize - vStart);
                     byte* tileWeight = lmHeadWeight + (long)vStart * rowBytes;
 
-                    QuantKernels.MatMulBatch(lmHeadType, tileWeight, pValidHidden, pTileLogits, hiddenDim, vCount, validCount);
+                    if (useGpuTiles)
+                    {
+                        gpu!.ForwardLmHeadTile(lmHeadType, vStart, vCount, pValidHidden, pTileLogits, hiddenDim, validCount);
+                    }
+                    else
+                    {
+                        QuantKernels.MatMulBatch(lmHeadType, tileWeight, pValidHidden, pTileLogits, hiddenDim, vCount, validCount);
+                    }
+
+                    if (logitSoftcap > 0.0f)
+                    {
+                        int totalElems = validCount * vCount;
+                        for (int idx = 0; idx < totalElems; idx++)
+                        {
+                            pTileLogits[idx] = logitSoftcap * MathF.Tanh(pTileLogits[idx] * invCap);
+                        }
+                    }
 
                     for (int i = 0; i < validCount; i++)
                     {
@@ -191,7 +213,8 @@ public static unsafe class FusedCrossEntropyLoss
         int seqLen,
         int hiddenDim,
         int vocabSize,
-        Glacier.Tune.Gpu.GpuLoraEngine? gpuEngine = null)
+        Glacier.Tune.Gpu.GpuLoraEngine? gpuEngine = null,
+        float logitSoftcap = 0.0f)
     {
         ArgumentNullException.ThrowIfNull(targetTokens);
         _ = inputTokens;
@@ -207,7 +230,7 @@ public static unsafe class FusedCrossEntropyLoss
                          gpu.SupportsBackwardGemm(lmHeadType);
 
 #if GLACIER_TENSOR_LOCAL
-        if (!canUseGpu && lmHeadType == GgufType.F32)
+        if (!canUseGpu && lmHeadType == GgufType.F32 && logitSoftcap <= 0.0f)
         {
             return Glacier.Tensor.Losses.FusedCrossEntropyLoss.ComputeLossAndGradients(
                 finalHidden,
@@ -260,7 +283,7 @@ public static unsafe class FusedCrossEntropyLoss
             }
 
             // 3. Tiled GPU VRAM execution branch (bounded tile logit memory, zero CPU logit downloads)
-            if (canUseGpu)
+            if (canUseGpu && logitSoftcap <= 0.0f)
             {
                 float gpuLoss = gpu!.ComputeTiledLmHeadLossAndGradients(
                     lmHeadType,
@@ -276,10 +299,12 @@ public static unsafe class FusedCrossEntropyLoss
                 return gpuLoss;
             }
 
-            // 4. 2D Tiled Online Streaming Softmax & Exact Unbiased Transpose-GEMM on CPU
+            // 4. 2D Tiled Online Streaming Softmax & Exact Unbiased Transpose-GEMM (CPU or GPU-tiled softcap)
             int actualTileSize = Math.Min(VocabTileSize, vocabSize);
             int numTiles = (vocabSize + actualTileSize - 1) / actualTileSize;
             int rowBytes = (int)GgufTypes.GetRowBytes(lmHeadType, hiddenDim);
+            bool useGpuTiles = canUseGpu && logitSoftcap > 0.0f;
+            float invCap = logitSoftcap > 0.0f ? 1.0f / logitSoftcap : 0.0f;
 
             float* pTileLogits = (float*)NativeMemory.AlignedAlloc(checked((nuint)validCount * (nuint)actualTileSize * sizeof(float)), 64);
             float* runningMax = (float*)NativeMemory.Alloc(checked((nuint)validCount), sizeof(float));
@@ -305,7 +330,23 @@ public static unsafe class FusedCrossEntropyLoss
                     int vCount = Math.Min(actualTileSize, vocabSize - vStart);
                     byte* tileWeight = lmHeadWeight + (long)vStart * rowBytes;
 
-                    QuantKernels.MatMulBatch(lmHeadType, tileWeight, pValidHidden, pTileLogits, hiddenDim, vCount, validCount);
+                    if (useGpuTiles)
+                    {
+                        gpu!.ForwardLmHeadTile(lmHeadType, vStart, vCount, pValidHidden, pTileLogits, hiddenDim, validCount);
+                    }
+                    else
+                    {
+                        QuantKernels.MatMulBatch(lmHeadType, tileWeight, pValidHidden, pTileLogits, hiddenDim, vCount, validCount);
+                    }
+
+                    if (logitSoftcap > 0.0f)
+                    {
+                        int totalElems = validCount * vCount;
+                        for (int idx = 0; idx < totalElems; idx++)
+                        {
+                            pTileLogits[idx] = logitSoftcap * MathF.Tanh(pTileLogits[idx] * invCap);
+                        }
+                    }
 
                     for (int i = 0; i < validCount; i++)
                     {
@@ -336,33 +377,83 @@ public static unsafe class FusedCrossEntropyLoss
 
                     if (numTiles > 1)
                     {
-                        QuantKernels.MatMulBatch(lmHeadType, tileWeight, pValidHidden, pTileLogits, hiddenDim, vCount, validCount);
+                        if (useGpuTiles)
+                        {
+                            gpu!.ForwardLmHeadTile(lmHeadType, vStart, vCount, pValidHidden, pTileLogits, hiddenDim, validCount);
+                        }
+                        else
+                        {
+                            QuantKernels.MatMulBatch(lmHeadType, tileWeight, pValidHidden, pTileLogits, hiddenDim, vCount, validCount);
+                        }
+
+                        if (logitSoftcap > 0.0f)
+                        {
+                            int totalElems = validCount * vCount;
+                            for (int idx = 0; idx < totalElems; idx++)
+                            {
+                                pTileLogits[idx] = logitSoftcap * MathF.Tanh(pTileLogits[idx] * invCap);
+                            }
+                        }
                     }
 
                     int vStartSnap = vStart;
                     int vCountSnap = vCount;
                     Parallel.For(0, validCount, i =>
                     {
-                        WriteTiledSoftmaxCrossEntropyGradients(
-                            pTileLogits + (long)i * vCountSnap,
-                            vStartSnap,
-                            vCountSnap,
-                            validTargetIds[i],
-                            runningMax[i],
-                            runningArgMax[i],
-                            runningSumOther[i],
-                            invDenom[i],
-                            invValid);
+                        float* row = pTileLogits + (long)i * vCountSnap;
+                        float[]? sech2 = logitSoftcap > 0.0f ? ArrayPool<float>.Shared.Rent(vCountSnap) : null;
+                        try
+                        {
+                            if (sech2 != null)
+                            {
+                                // row[v] currently holds y = softcap * tanh(z / softcap), so tanh = y / softcap
+                                for (int v = 0; v < vCountSnap; v++)
+                                {
+                                    float th = row[v] * invCap;
+                                    sech2[v] = 1.0f - th * th;
+                                }
+                            }
+
+                            WriteTiledSoftmaxCrossEntropyGradients(
+                                row,
+                                vStartSnap,
+                                vCountSnap,
+                                validTargetIds[i],
+                                runningMax[i],
+                                runningArgMax[i],
+                                runningSumOther[i],
+                                invDenom[i],
+                                invValid);
+
+                            if (sech2 != null)
+                            {
+                                for (int v = 0; v < vCountSnap; v++)
+                                {
+                                    row[v] *= sech2[v];
+                                }
+                            }
+                        }
+                        finally
+                        {
+                            if (sech2 != null) ArrayPool<float>.Shared.Return(sech2);
+                        }
                     });
 
-                    LoraKernels.AccumulateBaseBackward(
-                        lmHeadType,
-                        tileWeight,
-                        pTileLogits,
-                        pValidGrad,
-                        validCount,
-                        hiddenDim,
-                        vCount);
+                    if (useGpuTiles)
+                    {
+                        gpu!.AccumulateLmHeadTileBackward(lmHeadType, vStart, vCount, pTileLogits, pValidGrad, hiddenDim, validCount);
+                    }
+                    else
+                    {
+                        LoraKernels.AccumulateBaseBackward(
+                            lmHeadType,
+                            tileWeight,
+                            pTileLogits,
+                            pValidGrad,
+                            validCount,
+                            hiddenDim,
+                            vCount);
+                    }
                 }
 
                 ScatterValidGradients(pValidGrad, dFinalHidden, validSeqIndices, validCount, hiddenDim);
