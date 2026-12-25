@@ -153,6 +153,9 @@ public sealed unsafe partial class GpuLoraEngine : IDisposable
     private readonly IntPtr[] _dVBiasLayers;
     private readonly IntPtr[] _dAttnOutLayers;
     private readonly IntPtr[] _dAttnOutBiasLayers;
+    private readonly IntPtr[] _dAttnGateLayers;
+    private readonly IntPtr[] _dShortConvInLayers;
+    private readonly IntPtr[] _dShortConvOutLayers;
     private readonly IntPtr[] _dGateLayers;
     private readonly IntPtr[] _dUpLayers;
     private readonly IntPtr[] _dDownLayers;
@@ -201,6 +204,9 @@ public sealed unsafe partial class GpuLoraEngine : IDisposable
         _dVBiasLayers = new IntPtr[blockCount];
         _dAttnOutLayers = new IntPtr[blockCount];
         _dAttnOutBiasLayers = new IntPtr[blockCount];
+        _dAttnGateLayers = new IntPtr[blockCount];
+        _dShortConvInLayers = new IntPtr[blockCount];
+        _dShortConvOutLayers = new IntPtr[blockCount];
         _dGateLayers = new IntPtr[blockCount];
         _dUpLayers = new IntPtr[blockCount];
         _dDownLayers = new IntPtr[blockCount];
@@ -371,48 +377,80 @@ public sealed unsafe partial class GpuLoraEngine : IDisposable
         {
             var lw = _weights.Layers[l];
 
-            nuint qBytes = (nuint)GgufTypes.GetRowBytes(lw.QType, dim) * (nuint)qDim;
-            _dQLayers[l] = _driver.AllocateDevice(qBytes);
-            _driver.CopyToDevice(_dQLayers[l], (IntPtr)lw.QWeight, qBytes);
-
-            if (lw.QBias != null)
+            if (lw.IsShortConv)
             {
-                nuint qBiasBytes = (nuint)(qDim * sizeof(float));
-                _dQBiasLayers[l] = _driver.AllocateDevice(qBiasBytes);
-                _driver.CopyToDevice(_dQBiasLayers[l], (IntPtr)lw.QBias, qBiasBytes);
+                if (lw.ShortConvInProjWeight != null)
+                {
+                    nuint scInBytes = (nuint)GgufTypes.GetRowBytes(lw.ShortConvInProjType, dim) * (nuint)(3 * dim);
+                    _dShortConvInLayers[l] = _driver.AllocateDevice(scInBytes);
+                    _driver.CopyToDevice(_dShortConvInLayers[l], (IntPtr)lw.ShortConvInProjWeight, scInBytes);
+                }
+
+                if (lw.ShortConvOutProjWeight != null)
+                {
+                    nuint scOutBytes = (nuint)GgufTypes.GetRowBytes(lw.ShortConvOutProjType, dim) * (nuint)dim;
+                    _dShortConvOutLayers[l] = _driver.AllocateDevice(scOutBytes);
+                    _driver.CopyToDevice(_dShortConvOutLayers[l], (IntPtr)lw.ShortConvOutProjWeight, scOutBytes);
+                }
             }
-
-            nuint kBytes = (nuint)GgufTypes.GetRowBytes(lw.KType, dim) * (nuint)kvDim;
-            _dKLayers[l] = _driver.AllocateDevice(kBytes);
-            _driver.CopyToDevice(_dKLayers[l], (IntPtr)lw.KWeight, kBytes);
-
-            if (lw.KBias != null)
+            else
             {
-                nuint kBiasBytes = (nuint)(kvDim * sizeof(float));
-                _dKBiasLayers[l] = _driver.AllocateDevice(kBiasBytes);
-                _driver.CopyToDevice(_dKBiasLayers[l], (IntPtr)lw.KBias, kBiasBytes);
-            }
+                int lHeadDim = lw.HeadDim > 0 ? lw.HeadDim : headDim;
+                int lHeadsKv = lw.HeadsKv > 0 ? lw.HeadsKv : nHeadsKv;
+                int lQDim = nHeads * lHeadDim;
+                int lKvDim = lHeadsKv * lHeadDim;
 
-            nuint vBytes = (nuint)GgufTypes.GetRowBytes(lw.VType, dim) * (nuint)kvDim;
-            _dVLayers[l] = _driver.AllocateDevice(vBytes);
-            _driver.CopyToDevice(_dVLayers[l], (IntPtr)lw.VWeight, vBytes);
+                nuint qBytes = (nuint)GgufTypes.GetRowBytes(lw.QType, dim) * (nuint)lQDim;
+                _dQLayers[l] = _driver.AllocateDevice(qBytes);
+                _driver.CopyToDevice(_dQLayers[l], (IntPtr)lw.QWeight, qBytes);
 
-            if (lw.VBias != null)
-            {
-                nuint vBiasBytes = (nuint)(kvDim * sizeof(float));
-                _dVBiasLayers[l] = _driver.AllocateDevice(vBiasBytes);
-                _driver.CopyToDevice(_dVBiasLayers[l], (IntPtr)lw.VBias, vBiasBytes);
-            }
+                if (lw.QBias != null)
+                {
+                    nuint qBiasBytes = (nuint)(lQDim * sizeof(float));
+                    _dQBiasLayers[l] = _driver.AllocateDevice(qBiasBytes);
+                    _driver.CopyToDevice(_dQBiasLayers[l], (IntPtr)lw.QBias, qBiasBytes);
+                }
 
-            nuint attnOutBytes = (nuint)GgufTypes.GetRowBytes(lw.AttnOutType, qDim) * (nuint)dim;
-            _dAttnOutLayers[l] = _driver.AllocateDevice(attnOutBytes);
-            _driver.CopyToDevice(_dAttnOutLayers[l], (IntPtr)lw.AttnOutWeight, attnOutBytes);
+                nuint kBytes = (nuint)GgufTypes.GetRowBytes(lw.KType, dim) * (nuint)lKvDim;
+                _dKLayers[l] = _driver.AllocateDevice(kBytes);
+                _driver.CopyToDevice(_dKLayers[l], (IntPtr)lw.KWeight, kBytes);
 
-            if (lw.AttnOutBias != null)
-            {
-                nuint attnOutBiasBytes = (nuint)(dim * sizeof(float));
-                _dAttnOutBiasLayers[l] = _driver.AllocateDevice(attnOutBiasBytes);
-                _driver.CopyToDevice(_dAttnOutBiasLayers[l], (IntPtr)lw.AttnOutBias, attnOutBiasBytes);
+                if (lw.KBias != null)
+                {
+                    nuint kBiasBytes = (nuint)(lKvDim * sizeof(float));
+                    _dKBiasLayers[l] = _driver.AllocateDevice(kBiasBytes);
+                    _driver.CopyToDevice(_dKBiasLayers[l], (IntPtr)lw.KBias, kBiasBytes);
+                }
+
+                nuint vBytes = (nuint)GgufTypes.GetRowBytes(lw.VType, dim) * (nuint)lKvDim;
+                _dVLayers[l] = _driver.AllocateDevice(vBytes);
+                _driver.CopyToDevice(_dVLayers[l], (IntPtr)lw.VWeight, vBytes);
+
+                if (lw.VBias != null)
+                {
+                    nuint vBiasBytes = (nuint)(lKvDim * sizeof(float));
+                    _dVBiasLayers[l] = _driver.AllocateDevice(vBiasBytes);
+                    _driver.CopyToDevice(_dVBiasLayers[l], (IntPtr)lw.VBias, vBiasBytes);
+                }
+
+                if (lw.AttnGateWeight != null && !lw.IsGdn)
+                {
+                    int gateRows = lw.AttnGateOutDim > 0 ? lw.AttnGateOutDim : nHeads;
+                    nuint attnGateBytes = (nuint)GgufTypes.GetRowBytes(lw.AttnGateType, dim) * (nuint)gateRows;
+                    _dAttnGateLayers[l] = _driver.AllocateDevice(attnGateBytes);
+                    _driver.CopyToDevice(_dAttnGateLayers[l], (IntPtr)lw.AttnGateWeight, attnGateBytes);
+                }
+
+                nuint attnOutBytes = (nuint)GgufTypes.GetRowBytes(lw.AttnOutType, lQDim) * (nuint)dim;
+                _dAttnOutLayers[l] = _driver.AllocateDevice(attnOutBytes);
+                _driver.CopyToDevice(_dAttnOutLayers[l], (IntPtr)lw.AttnOutWeight, attnOutBytes);
+
+                if (lw.AttnOutBias != null)
+                {
+                    nuint attnOutBiasBytes = (nuint)(dim * sizeof(float));
+                    _dAttnOutBiasLayers[l] = _driver.AllocateDevice(attnOutBiasBytes);
+                    _driver.CopyToDevice(_dAttnOutBiasLayers[l], (IntPtr)lw.AttnOutBias, attnOutBiasBytes);
+                }
             }
 
             nuint gateBytes = (nuint)GgufTypes.GetRowBytes(lw.FfnGateType, dim) * (nuint)ffnDim;
@@ -465,6 +503,9 @@ public sealed unsafe partial class GpuLoraEngine : IDisposable
     public IntPtr GetVBias(int layer) => _dVBiasLayers[layer];
     public IntPtr GetAttnOut(int layer) => _dAttnOutLayers[layer];
     public IntPtr GetAttnOutBias(int layer) => _dAttnOutBiasLayers[layer];
+    public IntPtr GetAttnGate(int layer) => _dAttnGateLayers[layer];
+    public IntPtr GetShortConvIn(int layer) => _dShortConvInLayers[layer];
+    public IntPtr GetShortConvOut(int layer) => _dShortConvOutLayers[layer];
     public IntPtr GetGate(int layer) => _dGateLayers[layer];
     public IntPtr GetUp(int layer) => _dUpLayers[layer];
     public IntPtr GetDown(int layer) => _dDownLayers[layer];
@@ -506,6 +547,9 @@ public sealed unsafe partial class GpuLoraEngine : IDisposable
                 _driver.FreeDevice(_dVBiasLayers[l]);
                 _driver.FreeDevice(_dAttnOutLayers[l]);
                 _driver.FreeDevice(_dAttnOutBiasLayers[l]);
+                _driver.FreeDevice(_dAttnGateLayers[l]);
+                _driver.FreeDevice(_dShortConvInLayers[l]);
+                _driver.FreeDevice(_dShortConvOutLayers[l]);
                 _driver.FreeDevice(_dGateLayers[l]);
                 _driver.FreeDevice(_dUpLayers[l]);
                 _driver.FreeDevice(_dDownLayers[l]);

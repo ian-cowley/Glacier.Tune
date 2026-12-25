@@ -21,7 +21,8 @@ public static unsafe class CausalAttentionKernel
         float* q, float* k, float* v,
         float* output,
         float* attnProbsStorage, // [nHeadsQ, seqLen, seqLen]
-        int seqLen, int nHeadsQ, int nHeadsKv, int headDim)
+        int seqLen, int nHeadsQ, int nHeadsKv, int headDim,
+        int slidingWindow = 0)
     {
         int gqaRatio = nHeadsQ / nHeadsKv;
         float scale = 1.0f / MathF.Sqrt(headDim);
@@ -35,10 +36,16 @@ public static unsafe class CausalAttentionKernel
             {
                 float* qVec = q + ((long)i * nHeadsQ + h) * headDim;
                 float* pRow = probsHead + (long)i * seqLen;
+                int jStart = slidingWindow > 0 ? Math.Max(0, i - slidingWindow + 1) : 0;
 
-                // 1. Q * K^T with causal mask
+                if (jStart > 0)
+                {
+                    new Span<float>(pRow, jStart).Clear();
+                }
+
+                // 1. Q * K^T with causal (+ optional sliding window) mask
                 float maxScore = float.NegativeInfinity;
-                for (int j = 0; j <= i; j++)
+                for (int j = jStart; j <= i; j++)
                 {
                     float* kVec = k + ((long)j * nHeadsKv + kvH) * headDim;
                     float score = LoraKernels.DotSimd(qVec, kVec, headDim) * scale;
@@ -51,16 +58,17 @@ public static unsafe class CausalAttentionKernel
                     new Span<float>(pRow + i + 1, seqLen - (i + 1)).Clear();
                 }
 
-                // 2. Vectorized Softmax over valid lower-triangular entries [0 .. i]
-                float sumExp = SoftmaxExpInPlace(pRow, i + 1, maxScore);
+                // 2. Vectorized Softmax over valid window entries [jStart .. i]
+                int validLen = i - jStart + 1;
+                float sumExp = SoftmaxExpInPlace(pRow + jStart, validLen, maxScore);
                 float invSum = sumExp > 0f ? 1.0f / sumExp : 0f;
-                ScaleSimd(pRow, invSum, i + 1);
+                ScaleSimd(pRow + jStart, invSum, validLen);
 
                 // 3. Output = P * V
                 float* outVec = output + ((long)i * nHeadsQ + h) * headDim;
                 new Span<float>(outVec, headDim).Clear();
 
-                for (int j = 0; j <= i; j++)
+                for (int j = jStart; j <= i; j++)
                 {
                     float pVal = pRow[j];
                     if (pVal != 0f)
@@ -79,7 +87,8 @@ public static unsafe class CausalAttentionKernel
         float* q, float* k, float* v,
         float* attnProbsStorage, // [nHeadsQ, seqLen, seqLen]
         float* dq, float* dk, float* dv,
-        int seqLen, int nHeadsQ, int nHeadsKv, int headDim)
+        int seqLen, int nHeadsQ, int nHeadsKv, int headDim,
+        int slidingWindow = 0)
     {
         int gqaRatio = nHeadsQ / nHeadsKv;
         float scale = 1.0f / MathF.Sqrt(headDim);
@@ -105,7 +114,7 @@ public static unsafe class CausalAttentionKernel
                 fixed (float* pDkWs = rentedDk)
                 fixed (float* pDvWs = rentedDv)
                 {
-                    RunBackwardCore(dOutput, q, k, v, attnProbsStorage, dq, dk, dv, pDkWs, pDvWs, seqLen, nHeadsQ, nHeadsKv, headDim, gqaRatio, scale, perHeadKvElements);
+                    RunBackwardCore(dOutput, q, k, v, attnProbsStorage, dq, dk, dv, pDkWs, pDvWs, seqLen, nHeadsQ, nHeadsKv, headDim, gqaRatio, scale, perHeadKvElements, slidingWindow);
                 }
             }
             else
@@ -113,7 +122,7 @@ public static unsafe class CausalAttentionKernel
                 nuint workspaceBytes = checked((nuint)(totalWorkspaceElements * sizeof(float)));
                 nativeDk = (float*)NativeMemory.AllocZeroed(workspaceBytes);
                 nativeDv = (float*)NativeMemory.AllocZeroed(workspaceBytes);
-                RunBackwardCore(dOutput, q, k, v, attnProbsStorage, dq, dk, dv, nativeDk, nativeDv, seqLen, nHeadsQ, nHeadsKv, headDim, gqaRatio, scale, perHeadKvElements);
+                RunBackwardCore(dOutput, q, k, v, attnProbsStorage, dq, dk, dv, nativeDk, nativeDv, seqLen, nHeadsQ, nHeadsKv, headDim, gqaRatio, scale, perHeadKvElements, slidingWindow);
             }
         }
         finally
@@ -132,7 +141,8 @@ public static unsafe class CausalAttentionKernel
         float* dq, float* dk, float* dv,
         float* dkWorkspace, float* dvWorkspace,
         int seqLen, int nHeadsQ, int nHeadsKv, int headDim,
-        int gqaRatio, float scale, long perHeadKvElements)
+        int gqaRatio, float scale, long perHeadKvElements,
+        int slidingWindow)
     {
         Parallel.For(0, nHeadsQ, h =>
         {
@@ -158,10 +168,12 @@ public static unsafe class CausalAttentionKernel
                 {
                     float* dOutVec = dOutput + ((long)i * nHeadsQ + h) * headDim;
                     float* pRow = probsHead + (long)i * seqLen;
+                    int jStart = slidingWindow > 0 ? Math.Max(0, i - slidingWindow + 1) : 0;
+                    int validLen = i - jStart + 1;
 
-                    // 1. dP = dOut * V^T (only for j <= i)
+                    // 1. dP = dOut * V^T (only for j in [jStart .. i])
                     float dotPdP = 0.0f;
-                    for (int j = 0; j <= i; j++)
+                    for (int j = jStart; j <= i; j++)
                     {
                         float* vVec = v + ((long)j * nHeadsKv + kvH) * headDim;
                         float dp = LoraKernels.DotSimd(dOutVec, vVec, headDim);
@@ -170,11 +182,11 @@ public static unsafe class CausalAttentionKernel
                     }
 
                     // 2. Softmax backward: dS = P * (dP - dot(P, dP)) * scale
-                    ComputeDsRowSimd(pRow, dpRow, dsRow, dotPdP, scale, i + 1);
+                    ComputeDsRowSimd(pRow + jStart, dpRow.Slice(jStart, validLen), dsRow.Slice(jStart, validLen), dotPdP, scale, validLen);
 
                     // 3. dQ += dS * K
                     float* dqVec = dq + ((long)i * nHeadsQ + h) * headDim;
-                    for (int j = 0; j <= i; j++)
+                    for (int j = jStart; j <= i; j++)
                     {
                         float ds = dsRow[j];
                         if (ds != 0f)
@@ -186,7 +198,7 @@ public static unsafe class CausalAttentionKernel
 
                     // 4. dK and dV accumulations into isolated per-head buffer
                     float* qVec = q + ((long)i * nHeadsQ + h) * headDim;
-                    for (int j = 0; j <= i; j++)
+                    for (int j = jStart; j <= i; j++)
                     {
                         float ds = dsRow[j];
                         float pVal = pRow[j];

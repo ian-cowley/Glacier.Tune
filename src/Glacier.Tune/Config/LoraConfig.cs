@@ -12,7 +12,8 @@ public sealed class LoraConfig
     [
         "q_proj", "k_proj", "v_proj", "o_proj",
         "gate_proj", "up_proj", "down_proj",
-        "attn_qkv", "attn_gate", "ssm_out", "ssm_alpha", "ssm_beta"
+        "attn_qkv", "attn_gate", "ssm_out", "ssm_alpha", "ssm_beta",
+        "shortconv.in_proj", "shortconv.out_proj"
     ];
     public string Bias { get; set; } = "none";
     public int? Seed { get; set; } = 42;
