@@ -441,6 +441,19 @@ public sealed unsafe partial class GpuLoraEngine
                 outFeatures,
                 rank,
                 adapter.Scaling);
+            if (adapter.HasPissaResidual)
+            {
+                LoraKernels.ApplyLoraDelta(
+                    x.DataPointer,
+                    adapter.PissaBaseA!.DataPointer,
+                    adapter.PissaBaseB!.DataPointer,
+                    output.DataPointer,
+                    seqLen,
+                    inFeatures,
+                    outFeatures,
+                    rank,
+                    -adapter.Scaling);
+            }
             return;
         }
 
@@ -453,6 +466,18 @@ public sealed unsafe partial class GpuLoraEngine
         for (int i = 0; i < outSpan.Length; i++)
         {
             outSpan[i] += deltaSpan[i];
+        }
+
+        if (adapter.HasPissaResidual)
+        {
+            using var pissaLr = TensorOps.MatMul(x, adapter.PissaBaseA!, GpuTarget.Cpu);
+            using var pissaDelta = TensorOps.MatMul(pissaLr, adapter.PissaBaseB!, GpuTarget.Cpu);
+            using var pissaScaled = TensorOps.Scale(pissaDelta, -adapter.Scaling);
+            var pissaSpan = pissaScaled.AsSpan();
+            for (int i = 0; i < outSpan.Length; i++)
+            {
+                outSpan[i] += pissaSpan[i];
+            }
         }
     }
 
@@ -567,6 +592,10 @@ public sealed unsafe partial class GpuLoraEngine
             if (_metal != null)
             {
                 MetalDispatchLoraForward(dX, dA, dB, dLr, dY, seqLen, inFeatures, outFeatures, rank, scaling);
+                if (adapter.HasPissaResidual && state.DPissaA != IntPtr.Zero && state.DPissaB != IntPtr.Zero)
+                {
+                    MetalDispatchLoraForward(dX, state.DPissaA, state.DPissaB, dLr, dY, seqLen, inFeatures, outFeatures, rank, -scaling);
+                }
                 return;
             }
 
@@ -605,6 +634,31 @@ public sealed unsafe partial class GpuLoraEngine
                 0, IntPtr.Zero,
                 (IntPtr)pAddArgs,
                 IntPtr.Zero), "LaunchKernel(tune_lora_add_b)");
+
+            if (adapter.HasPissaResidual && state.DPissaA != IntPtr.Zero && state.DPissaB != IntPtr.Zero)
+            {
+                IntPtr dPissaA = state.DPissaA;
+                IntPtr dPissaB = state.DPissaB;
+                float negScaling = -scaling;
+                pProjArgs[1] = &dPissaA;
+                _driver.Check(_driver.LaunchKernel(
+                    _fnLoraProjLr,
+                    (uint)rank, (uint)seqLen, 1,
+                    256, 1, 1,
+                    0, IntPtr.Zero,
+                    (IntPtr)pProjArgs,
+                    IntPtr.Zero), "LaunchKernel(tune_pissa_proj_lr)");
+
+                pAddArgs[2] = &dPissaB;
+                pAddArgs[6] = &negScaling;
+                _driver.Check(_driver.LaunchKernel(
+                    _fnLoraAddB,
+                    gridX, (uint)seqLen, 1,
+                    256, 1, 1,
+                    0, IntPtr.Zero,
+                    (IntPtr)pAddArgs,
+                    IntPtr.Zero), "LaunchKernel(tune_pissa_add_b)");
+            }
         }
     }
 

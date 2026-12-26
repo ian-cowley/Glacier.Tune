@@ -53,6 +53,11 @@ public sealed class DpoTrainingArguments
     public double LabelSmoothing { get; set; } = 0.0;
     public bool LengthNormalizedLogProbs { get; set; } = true;
     public float LearningRate { get; set; } = 5e-5f;
+    /// <summary>
+    /// LoRA+ asymmetric learning-rate multiplier for LoRA <c>B</c> matrices (<c>lr_B = LoraPlusLrRatio * lr_A</c>).
+    /// Defaults to <c>1.0</c> (standard symmetric LoRA); recommended LoRA+ range is <c>8.0–16.0</c>.
+    /// </summary>
+    public float LoraPlusLrRatio { get; set; } = 1.0f;
     public float Beta1 { get; set; } = 0.9f;
     public float Beta2 { get; set; } = 0.999f;
     public float Eps { get; set; } = 1e-8f;
@@ -240,13 +245,17 @@ public sealed class DpoTrainer : IDisposable
         _policyModel = policyModel ?? throw new ArgumentNullException(nameof(policyModel));
         _args = args ?? throw new ArgumentNullException(nameof(args));
         _referenceModel = referenceModel;
+        float[]? lrMultipliers = _args.LoraPlusLrRatio != 1.0f
+            ? _policyModel.GetLoraPlusLrMultipliers(_args.LoraPlusLrRatio)
+            : null;
         _optimizer = new StatefulAdamW(
             _policyModel.TrainableParameters,
             lr: _args.LearningRate,
             beta1: _args.Beta1,
             beta2: _args.Beta2,
             eps: _args.Eps,
-            weightDecay: _args.WeightDecay);
+            weightDecay: _args.WeightDecay,
+            parameterLrMultipliers: lrMultipliers);
     }
 
     public void ResumeFromCheckpoint(string adapterFilePath, float? annealedLearningRate = null, int startingStep = 0)

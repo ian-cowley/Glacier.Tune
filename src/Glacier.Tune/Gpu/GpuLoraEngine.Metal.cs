@@ -1356,6 +1356,47 @@ public sealed unsafe partial class GpuLoraEngine
         EndMetalBatch(batched);
     }
 
+    private void MetalDispatchPissaResidualBackwardDx(
+        IntPtr dDY, IntPtr dPissaA, IntPtr dPissaB, IntPtr dLr, IntPtr dDXOut,
+        int seqLen, int inFeatures, int outFeatures, int rank, float negScaling)
+    {
+        bool batched = TryBeginMetalBatch();
+        try
+        {
+            var pDlr = new MetalLoraParams { SeqLen = seqLen, Feat = outFeatures, Rank = rank, Scaling = negScaling };
+            Span<(IntPtr, nuint, nuint)> bDlr = stackalloc (IntPtr, nuint, nuint)[3];
+            bDlr[0] = BindMetal(dDY, 0);
+            bDlr[1] = BindMetal(dPissaB, 1);
+            bDlr[2] = BindMetal(dLr, 2);
+            _metal!.DispatchCompute(
+                _metalPipelines["lora_bwd_dlr"],
+                MetalSize.Create2D((nuint)rank, (nuint)seqLen),
+                MetalSize.Create1D(256),
+                bDlr,
+                MemoryMarshal.AsBytes(MemoryMarshal.CreateReadOnlySpan(ref pDlr, 1)),
+                3);
+
+            var pDx = new MetalLoraParams { SeqLen = seqLen, Feat = inFeatures, Rank = rank, Scaling = 1.0f };
+            Span<(IntPtr, nuint, nuint)> bDx = stackalloc (IntPtr, nuint, nuint)[3];
+            bDx[0] = BindMetal(dLr, 0);
+            bDx[1] = BindMetal(dPissaA, 1);
+            bDx[2] = BindMetal(dDXOut, 2);
+            _metal.DispatchCompute(
+                _metalPipelines["lora_bwd_dx"],
+                MetalSize.Create2D((nuint)((inFeatures + 63) / 64), (nuint)seqLen),
+                MetalSize.Create2D(64, 1),
+                bDx,
+                MemoryMarshal.AsBytes(MemoryMarshal.CreateReadOnlySpan(ref pDx, 1)),
+                3);
+        }
+        catch
+        {
+            EndMetalBatch(batched, faulted: true);
+            throw;
+        }
+        EndMetalBatch(batched);
+    }
+
     private void MetalDispatchCeTileStats(IntPtr dTileLogits, IntPtr dTargetIds, int vStart, int vCount, int validCount)
     {
         var p = new MetalCeTileParams { VStart = vStart, VCount = vCount, ValidCount = validCount, GradScale = 0.0f };

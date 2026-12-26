@@ -141,6 +141,63 @@ public static unsafe partial class LoraKernels
         }
     }
 
+    /// <summary>
+    /// Accumulates low-rank input gradient <c>dXInput += scaling * (dY * B^T) * A^T</c>
+    /// without modifying adapter gradients (used for frozen <c>PiSSA</c> base-residual backpropagation).
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    public static void AccumulateLowRankInputGrad(
+        float* pDY,
+        float* pA,
+        float* pB,
+        float* pDXInput,
+        int seqLen,
+        int inFeatures,
+        int outFeatures,
+        int rank,
+        float scaling)
+    {
+        if (pDXInput == null || seqLen <= 0 || rank <= 0 || scaling == 0f) return;
+
+        int lrCount = checked(seqLen * rank);
+        float[] dLowRankArr = ArrayPool<float>.Shared.Rent(lrCount);
+        try
+        {
+            fixed (float* pDLowRank = dLowRankArr)
+            {
+                if ((long)seqLen * outFeatures * rank >= ParallelWorkThreshold)
+                {
+                    float* pDLRLocal = pDLowRank;
+                    Parallel.For(0, seqLen, s => ComputeDLowRankRow(pDY + (long)s * outFeatures, pB, pDLRLocal + (long)s * rank, outFeatures, rank));
+                }
+                else
+                {
+                    for (int s = 0; s < seqLen; s++)
+                    {
+                        ComputeDLowRankRow(pDY + (long)s * outFeatures, pB, pDLowRank + (long)s * rank, outFeatures, rank);
+                    }
+                }
+
+                if ((long)seqLen * inFeatures * rank >= ParallelWorkThreshold)
+                {
+                    float* pDLRLocal = pDLowRank;
+                    Parallel.For(0, seqLen, s => AccumulateDXRow(pDLRLocal + (long)s * rank, pA, pDXInput + (long)s * inFeatures, inFeatures, rank, scaling));
+                }
+                else
+                {
+                    for (int s = 0; s < seqLen; s++)
+                    {
+                        AccumulateDXRow(pDLowRank + (long)s * rank, pA, pDXInput + (long)s * inFeatures, inFeatures, rank, scaling);
+                    }
+                }
+            }
+        }
+        finally
+        {
+            ArrayPool<float>.Shared.Return(dLowRankArr);
+        }
+    }
+
     private static void ComputeLowRankForward(float* pX, float* pA, float* pLowRank, int seqLen, int inFeatures, int rank)
     {
         if ((long)seqLen * inFeatures * rank >= ParallelWorkThreshold)

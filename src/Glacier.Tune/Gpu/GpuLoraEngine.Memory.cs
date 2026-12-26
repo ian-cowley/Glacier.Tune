@@ -188,6 +188,30 @@ public sealed unsafe partial class GpuLoraEngine
                     _loraBuffers[adapter] = state;
                 }
 
+                if (adapter.HasPissaResidual)
+                {
+                    if (state.DPissaA == IntPtr.Zero)
+                    {
+                        IntPtr dPissaA = IntPtr.Zero;
+                        IntPtr dPissaB = IntPtr.Zero;
+                        try
+                        {
+                            dPissaA = AllocDevice(aBytes);
+                            dPissaB = AllocDevice(bBytes);
+                        }
+                        catch
+                        {
+                            if (dPissaB != IntPtr.Zero) FreeDev(dPissaB);
+                            if (dPissaA != IntPtr.Zero) FreeDev(dPissaA);
+                            throw;
+                        }
+                        state.DPissaA = dPissaA;
+                        state.DPissaB = dPissaB;
+                    }
+                    CopyHtoD(state.DPissaA, (IntPtr)adapter.PissaBaseA!.DataPointer, aBytes);
+                    CopyHtoD(state.DPissaB, (IntPtr)adapter.PissaBaseB!.DataPointer, bBytes);
+                }
+
                 CopyHtoD(state.DA, (IntPtr)adapter.AdapterA.DataPointer, aBytes);
                 CopyHtoD(state.DB, (IntPtr)adapter.AdapterB.DataPointer, bBytes);
                 MemsetZero(state.DGradA, aBytes, "MemsetD8(dGradA)");

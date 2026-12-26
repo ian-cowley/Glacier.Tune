@@ -24,6 +24,8 @@ public sealed unsafe class LoraAdapter : IDisposable
     private readonly bool _isEnabled;
     private readonly Tensor<float> _adapterA; // [InFeatures, Rank]
     private readonly Tensor<float> _adapterB; // [Rank, OutFeatures]
+    private Tensor<float>? _pissaBaseA;       // Frozen PiSSA initial A_0 [InFeatures, Rank]
+    private Tensor<float>? _pissaBaseB;       // Frozen PiSSA initial B_0 [Rank, OutFeatures]
     private readonly List<Tensor<float>> _trainableParameters;
     private readonly GpuTarget _target;
     private Glacier.Tune.Gpu.GpuLoraEngine? _gpuEngine;
@@ -38,20 +40,25 @@ public sealed unsafe class LoraAdapter : IDisposable
     public bool IsEnabled => _isEnabled;
     public Tensor<float> AdapterA => _adapterA;
     public Tensor<float> AdapterB => _adapterB;
+    public bool HasPissaResidual => _pissaBaseA != null && _pissaBaseB != null;
+    internal bool HasPartialPissaResidual => (_pissaBaseA != null) != (_pissaBaseB != null);
+    public Tensor<float>? PissaBaseA => _pissaBaseA;
+    public Tensor<float>? PissaBaseB => _pissaBaseB;
     public IReadOnlyList<Tensor<float>> TrainableParameters => _trainableParameters;
     public GpuTarget Target => _target;
     public IntPtr BaseWeightPtr => _dBaseWeight;
     public IntPtr BaseBiasPtr => _dBaseBias;
 
     /// <summary>
-    /// Returns true if this adapter is disabled or if AdapterB is currently all zeros (Delta W == 0).
-    /// Exits on the first non-zero weight in O(1) once training updates B.
+    /// Returns true if this adapter is disabled or if AdapterB is currently all zeros (Delta W == 0)
+    /// and no PiSSA residual is active. Exits on the first non-zero weight in O(1) once training updates B.
     /// </summary>
     public bool IsZeroDelta
     {
         get
         {
             if (!_isEnabled || _scaling == 0f) return true;
+            if (HasPissaResidual) return false;
             float* pB = _adapterB.DataPointer;
             int len = (int)_adapterB.ElementCount;
             int i = 0;
@@ -83,6 +90,60 @@ public sealed unsafe class LoraAdapter : IDisposable
         _gpuEngine = engine;
         _dBaseWeight = dBaseWeight;
         _dBaseBias = dBaseBias;
+    }
+
+    /// <summary>
+    /// Initializes this adapter using <c>PiSSA</c> (arXiv:2404.02948) top-<c>r</c> principal SVD factors
+    /// of the frozen base weight matrix, caching frozen <c>(A_0, B_0)</c> so step-0 output is bit-exact
+    /// with the base model (<c>W + scaling * (A*B - A_0*B_0) = W</c>) without modifying read-only GGUF memory.
+    /// </summary>
+    public void InitializePissa(
+        GgufType baseType,
+        byte* baseWeightData,
+        int seed = 42,
+        int powerIterations = 2,
+        int oversampling = 8)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (!_isEnabled || baseWeightData == null || _scaling <= 0f) return;
+
+        PissaInitializer.ComputeTopRSvd(
+            baseType,
+            baseWeightData,
+            _inFeatures,
+            _outFeatures,
+            _rank,
+            _scaling,
+            _adapterA.DataPointer,
+            _adapterB.DataPointer,
+            seed,
+            powerIterations,
+            oversampling);
+
+        _pissaBaseA?.Dispose();
+        _pissaBaseB?.Dispose();
+        _pissaBaseA = _adapterA.Clone();
+        _pissaBaseB = _adapterB.Clone();
+    }
+
+    internal Tensor<float> EnsurePissaBaseA()
+    {
+        _pissaBaseA ??= Tensor<float>.Zeros(_inFeatures, _rank);
+        return _pissaBaseA;
+    }
+
+    internal Tensor<float> EnsurePissaBaseB()
+    {
+        _pissaBaseB ??= Tensor<float>.Zeros(_rank, _outFeatures);
+        return _pissaBaseB;
+    }
+
+    internal void ClearPissaResidual()
+    {
+        _pissaBaseA?.Dispose();
+        _pissaBaseB?.Dispose();
+        _pissaBaseA = null;
+        _pissaBaseB = null;
     }
 
     public LoraAdapter(
@@ -160,7 +221,7 @@ public sealed unsafe class LoraAdapter : IDisposable
             }
         }
 
-        // 2. LoRA adapter: output += (alpha / r) * (X * A) * B
+        // 2. LoRA adapter: output += (alpha / r) * (X * A) * B  (- (alpha / r) * (X * A_0) * B_0 when PiSSA)
         if (!_isEnabled || IsZeroDelta) return;
 
         if (x.IsContiguous && output.IsContiguous && _adapterA.IsContiguous && _adapterB.IsContiguous)
@@ -175,6 +236,20 @@ public sealed unsafe class LoraAdapter : IDisposable
                 _outFeatures,
                 _rank,
                 _scaling);
+
+            if (HasPissaResidual)
+            {
+                LoraKernels.ApplyLoraDelta(
+                    x.DataPointer,
+                    _pissaBaseA!.DataPointer,
+                    _pissaBaseB!.DataPointer,
+                    output.DataPointer,
+                    seqLen,
+                    _inFeatures,
+                    _outFeatures,
+                    _rank,
+                    -_scaling);
+            }
         }
         else
         {
@@ -187,6 +262,18 @@ public sealed unsafe class LoraAdapter : IDisposable
             for (int i = 0; i < outSpan.Length; i++)
             {
                 outSpan[i] += deltaSpan[i];
+            }
+
+            if (HasPissaResidual)
+            {
+                using var pissaLr = TensorOps.MatMul(x, _pissaBaseA!, _target);
+                using var pissaDelta = TensorOps.MatMul(pissaLr, _pissaBaseB!, _target);
+                using var pissaScaled = TensorOps.Scale(pissaDelta, -_scaling);
+                var pissaSpan = pissaScaled.AsSpan();
+                for (int i = 0; i < outSpan.Length; i++)
+                {
+                    outSpan[i] += pissaSpan[i];
+                }
             }
         }
     }
@@ -252,6 +339,20 @@ public sealed unsafe class LoraAdapter : IDisposable
                 _outFeatures,
                 _rank,
                 _scaling);
+
+            if (HasPissaResidual && pDX != null)
+            {
+                LoraKernels.AccumulateLowRankInputGrad(
+                    dY.DataPointer,
+                    _pissaBaseA!.DataPointer,
+                    _pissaBaseB!.DataPointer,
+                    pDX,
+                    seqLen,
+                    _inFeatures,
+                    _outFeatures,
+                    _rank,
+                    -_scaling);
+            }
             return;
         }
 
@@ -298,6 +399,20 @@ public sealed unsafe class LoraAdapter : IDisposable
             for (int i = 0; i < dXSpan.Length; i++)
             {
                 dXSpan[i] += loraSpan[i];
+            }
+
+            if (HasPissaResidual)
+            {
+                using var pbT = _pissaBaseB!.Transpose();
+                using var pissaDlr = TensorOps.MatMul(dY, pbT, _target);
+                using var paT = _pissaBaseA!.Transpose();
+                using var pissaDx = TensorOps.MatMul(pissaDlr, paT, _target);
+                using var pissaDxScaled = TensorOps.Scale(pissaDx, -_scaling);
+                var pissaSpan = pissaDxScaled.AsSpan();
+                for (int i = 0; i < dXSpan.Length; i++)
+                {
+                    dXSpan[i] += pissaSpan[i];
+                }
             }
         }
     }
@@ -348,6 +463,8 @@ public sealed unsafe class LoraAdapter : IDisposable
             _gpuEngine = null;
             _adapterA.Dispose();
             _adapterB.Dispose();
+            _pissaBaseA?.Dispose();
+            _pissaBaseB?.Dispose();
         }
     }
 }

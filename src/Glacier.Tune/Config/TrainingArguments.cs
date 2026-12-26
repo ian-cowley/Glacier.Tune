@@ -28,4 +28,10 @@ public sealed class TrainingArguments
     public float Eps { get; set; } = 1e-8f;
     public bool IsQLora { get; set; } = true;
     public int QuantBits { get; set; } = 4;
+
+    /// <summary>
+    /// <c>LoRA+</c> (arXiv:2402.12354) learning-rate multiplier for <c>AdapterB</c> relative to <c>AdapterA</c>
+    /// (<c>lr_B = LoraPlusLrRatio * lr_A</c>). Default <c>1.0</c> uses standard symmetric LoRA LR; set to <c>8.0–16.0</c> for <c>LoRA+</c>.
+    /// </summary>
+    public float LoraPlusLrRatio { get; set; } = 1.0f;
 }

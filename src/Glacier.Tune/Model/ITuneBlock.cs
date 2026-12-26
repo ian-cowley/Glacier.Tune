@@ -26,11 +26,22 @@ public interface ITuneBlock : IDisposable
 
 internal static class TuneBlockSerialization
 {
+    public static int CountAdapterTensors(LoraAdapter? adapter)
+    {
+        if (adapter == null || !adapter.IsEnabled) return 0;
+        return adapter.HasPissaResidual ? 4 : 2;
+    }
+
     public static void WriteAdapterPair(BinaryWriter bw, int layerIndex, string ggufProj, LoraAdapter? adapter)
     {
         if (adapter == null || !adapter.IsEnabled) return;
         WriteTensor(bw, $"blk.{layerIndex}.{ggufProj}.lora_a.weight", adapter.AdapterA);
         WriteTensor(bw, $"blk.{layerIndex}.{ggufProj}.lora_b.weight", adapter.AdapterB);
+        if (adapter.HasPissaResidual)
+        {
+            WriteTensor(bw, $"blk.{layerIndex}.{ggufProj}.pissa_a.weight", adapter.PissaBaseA!);
+            WriteTensor(bw, $"blk.{layerIndex}.{ggufProj}.pissa_b.weight", adapter.PissaBaseB!);
+        }
     }
 
     public static void WriteManifestEntry(StreamWriter writer, int layerIndex, string manifestProj, LoraAdapter? adapter)

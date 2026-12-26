@@ -875,6 +875,89 @@ public sealed unsafe class GgufLoraModel : IDisposable
         }
     }
 
+    private IEnumerable<LoraAdapter> EnumerateAllAdapters()
+    {
+        for (int l = 0; l < _blocks.Count; l++)
+        {
+            var tb = _blocks[l];
+            yield return tb.QProj;
+            yield return tb.KProj;
+            yield return tb.VProj;
+            if (tb.QkvProj != null) yield return tb.QkvProj;
+            if (tb.AttnGateProj != null) yield return tb.AttnGateProj;
+            yield return tb.OProj;
+            yield return tb.GateProj;
+            yield return tb.UpProj;
+            yield return tb.DownProj;
+        }
+        for (int l = 0; l < _gdnBlocks.Count; l++)
+        {
+            var gb = _gdnBlocks[l];
+            yield return gb.QkvProj;
+            yield return gb.AttnGateProj;
+            yield return gb.AlphaProj;
+            yield return gb.BetaProj;
+            yield return gb.SsmOutProj;
+            yield return gb.GateProj;
+            yield return gb.UpProj;
+            yield return gb.DownProj;
+        }
+        for (int l = 0; l < _shortConvBlocks.Count; l++)
+        {
+            var sc = _shortConvBlocks[l];
+            yield return sc.InProj;
+            yield return sc.OutProj;
+            yield return sc.GateProj;
+            yield return sc.UpProj;
+            yield return sc.DownProj;
+        }
+        for (int l = 0; l < _gemma4Blocks.Count; l++)
+        {
+            var g4 = _gemma4Blocks[l];
+            yield return g4.QProj;
+            if (g4.KProj != null) yield return g4.KProj;
+            if (g4.VProj != null) yield return g4.VProj;
+            yield return g4.OProj;
+            yield return g4.GateProj;
+            yield return g4.UpProj;
+            yield return g4.DownProj;
+            if (g4.PleInpGateProj != null) yield return g4.PleInpGateProj;
+            if (g4.PleProj != null) yield return g4.PleProj;
+        }
+    }
+
+    /// <summary>
+    /// Builds per-parameter learning-rate multipliers for <c>LoRA+</c> (arXiv:2402.12354),
+    /// assigning <c>1.0</c> to every LoRA <c>A</c> matrix and <paramref name="loraPlusLrRatio"/>
+    /// to every LoRA <c>B</c> matrix in <see cref="TrainableParameters"/> order.
+    /// </summary>
+    public float[] GetLoraPlusLrMultipliers(float loraPlusLrRatio)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (!float.IsFinite(loraPlusLrRatio) || loraPlusLrRatio <= 0f)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(loraPlusLrRatio),
+                $"LoRA+ learning-rate ratio must be finite and positive, got {loraPlusLrRatio}.");
+        }
+
+        var bParams = new HashSet<Tensor<float>>(ReferenceEqualityComparer.Instance);
+        foreach (var adapter in EnumerateAllAdapters())
+        {
+            if (adapter.IsEnabled)
+            {
+                bParams.Add(adapter.AdapterB);
+            }
+        }
+
+        var multipliers = new float[_trainableParameters.Count];
+        for (int i = 0; i < _trainableParameters.Count; i++)
+        {
+            multipliers[i] = bParams.Contains(_trainableParameters[i]) ? loraPlusLrRatio : 1.0f;
+        }
+        return multipliers;
+    }
+
     /// <summary>
     /// Executes the full-sequence forward pass through all layers (optionally with activation checkpointing),
     /// computes online fused cross-entropy loss against target labels, and backpropagates through
@@ -1352,6 +1435,10 @@ public sealed unsafe class GgufLoraModel : IDisposable
                 }
                 json.WriteEndArray();
                 json.WriteString("bias", _config.Bias);
+                if (_config.InitMethod == LoraInitMethod.Pissa)
+                {
+                    json.WriteString("init_lora_weights", "pissa");
+                }
                 json.WriteString("peft_type", "LORA");
                 json.WriteString("task_type", "CAUSAL_LM");
                 json.WriteEndObject();
@@ -1406,6 +1493,7 @@ public sealed unsafe class GgufLoraModel : IDisposable
             throw new InvalidDataException($"LoRA adapter rank mismatch: file specifies rank {rank}, model is configured with rank {_config.Rank}.");
 
         int loadedCount = 0;
+        int loadedPissaCount = 0;
 
         for (int t = 0; t < tensorCount; t++)
         {
@@ -1426,7 +1514,7 @@ public sealed unsafe class GgufLoraModel : IDisposable
             if (byteCount > fs.Length - fs.Position)
                 throw new InvalidDataException($"Truncated LoRA binary payload for '{name}': expected {byteCount} bytes, only {fs.Length - fs.Position} remaining.");
 
-            Tensor<float>? targetTensor = FindTargetTensor(name, dim0, dim1, out bool needsTranspose);
+            Tensor<float>? targetTensor = FindTargetTensor(name, dim0, dim1, out bool needsTranspose, out bool isPissaTensor);
             if (targetTensor != null)
             {
                 if (elemCount != targetTensor.ElementCount)
@@ -1461,6 +1549,7 @@ public sealed unsafe class GgufLoraModel : IDisposable
                     System.Buffers.ArrayPool<float>.Shared.Return(temp);
                 }
                 loadedCount++;
+                if (isPissaTensor) loadedPissaCount++;
             }
             else
             {
@@ -1478,6 +1567,25 @@ public sealed unsafe class GgufLoraModel : IDisposable
             throw new InvalidDataException($"LoRA adapter '{binPath}' matched 0/{tensorCount} tensors in the current model.");
         }
 
+        if (loadedCount > 0 && loadedPissaCount == 0)
+        {
+            foreach (var adapter in EnumerateAllAdapters())
+            {
+                adapter.ClearPissaResidual();
+            }
+        }
+        else if (loadedPissaCount > 0)
+        {
+            foreach (var adapter in EnumerateAllAdapters())
+            {
+                if (adapter.HasPartialPissaResidual)
+                {
+                    adapter.ClearPissaResidual();
+                    throw new InvalidDataException($"LoRA adapter '{binPath}' contains an incomplete PiSSA residual pair (both pissa_a and pissa_b are required).");
+                }
+            }
+        }
+
         if (rank > 0 && MathF.Abs(alpha - _config.Alpha) > 1e-6f)
         {
             _config.Alpha = alpha;
@@ -1493,9 +1601,10 @@ public sealed unsafe class GgufLoraModel : IDisposable
         GlacierDiagnostics.LogInformation($"[LORA] Successfully loaded {loadedCount}/{tensorCount} adapter tensors across {Math.Min(layerCount, _layerBlocks.Count)} layers (rank={rank}, alpha={alpha}).");
     }
 
-    private Tensor<float>? FindTargetTensor(string name, int dim0, int dim1, out bool needsTranspose)
+    private Tensor<float>? FindTargetTensor(string name, int dim0, int dim1, out bool needsTranspose, out bool isPissaTensor)
     {
         needsTranspose = false;
+        isPissaTensor = false;
         var parts = name.Split('.');
         if (parts.Length >= 5 && parts[0] == "blk" && parts[^1] == "weight" && int.TryParse(parts[1], out int layerIdx) && layerIdx >= 0 && layerIdx < _layerBlocks.Count)
         {
@@ -1510,8 +1619,11 @@ public sealed unsafe class GgufLoraModel : IDisposable
                 {
                     "lora_a" => adapter.AdapterA,
                     "lora_b" => adapter.AdapterB,
+                    "pissa_a" => adapter.EnsurePissaBaseA(),
+                    "pissa_b" => adapter.EnsurePissaBaseB(),
                     _ => null
                 };
+                isPissaTensor = matrix is "pissa_a" or "pissa_b";
 
                 if (tensor != null)
                 {

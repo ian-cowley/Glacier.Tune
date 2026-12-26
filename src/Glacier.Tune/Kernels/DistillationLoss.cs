@@ -5,6 +5,21 @@ using System.Buffers;
 using System.Threading.Tasks;
 
 /// <summary>
+/// Divergence objective for Generalized Knowledge Distillation (<c>GKD</c>, arXiv:2306.13649).
+/// </summary>
+public enum DistillationDivergence
+{
+    /// <summary>Mode-covering forward KL divergence <c>KL(P_T || Q_S)</c>.</summary>
+    ForwardKl = 0,
+
+    /// <summary>Mode-seeking reverse KL divergence <c>KL(Q_S || P_T)</c> (ideal for on-policy student rollouts).</summary>
+    ReverseKl = 1,
+
+    /// <summary>Generalized Jensen-Shannon divergence <c>beta * KL(P_T || M_beta) + (1 - beta) * KL(Q_S || M_beta)</c>.</summary>
+    GeneralizedJsd = 2
+}
+
+/// <summary>
 /// Knowledge-distillation and hidden-state alignment losses with exact analytical gradients.
 /// </summary>
 public static class DistillationLoss
@@ -22,11 +37,42 @@ public static class DistillationLoss
         float temperature,
         float kdAlpha,
         Span<float> dStudentLogits)
+        => ComputeGkdLogitDivergenceAndCe(
+            studentLogits,
+            teacherLogits,
+            targetTokens,
+            numTokens,
+            vocabSize,
+            temperature,
+            kdAlpha,
+            dStudentLogits,
+            DistillationDivergence.ForwardKl,
+            jsdBeta: 0.5f);
+
+    /// <summary>
+    /// Computes Generalized Knowledge Distillation (<c>GKD</c>) logit divergence (<c>ForwardKl</c>,
+    /// <c>ReverseKl</c>, or <c>GeneralizedJsd</c> with mixing parameter <paramref name="jsdBeta"/>)
+    /// scaled by <c>tau^2</c> plus optional next-token Cross-Entropy, writing exact analytical
+    /// gradients into <paramref name="dStudentLogits"/>.
+    /// </summary>
+    public static double ComputeGkdLogitDivergenceAndCe(
+        ReadOnlySpan<float> studentLogits,
+        ReadOnlySpan<float> teacherLogits,
+        ReadOnlySpan<int> targetTokens,
+        int numTokens,
+        int vocabSize,
+        float temperature,
+        float kdAlpha,
+        Span<float> dStudentLogits,
+        DistillationDivergence divergence = DistillationDivergence.GeneralizedJsd,
+        float jsdBeta = 0.5f)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(numTokens);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(vocabSize);
-        if (temperature <= 0.0f)
+        if (temperature <= 0.0f || !float.IsFinite(temperature))
             throw new ArgumentOutOfRangeException(nameof(temperature));
+        if (divergence == DistillationDivergence.GeneralizedJsd && (jsdBeta < 0.0f || jsdBeta > 1.0f || !float.IsFinite(jsdBeta)))
+            throw new ArgumentOutOfRangeException(nameof(jsdBeta), "JSD mixing parameter beta must be in [0, 1].");
 
         int total = checked(numTokens * vocabSize);
         if (studentLogits.Length < total || teacherLogits.Length < total || dStudentLogits.Length < total)
@@ -75,10 +121,10 @@ public static class DistillationLoss
                             var zS = new ReadOnlySpan<float>((float*)zsAddr + off, vocabSize);
                             var dzS = new Span<float>((float*)dzAddr + off, vocabSize);
                             int targetTok = hasTargets ? ((int*)tgtAddr)[t] : -1;
-                            tokenLosses[t] = ComputeSingleTokenKlAndCe(
+                            tokenLosses[t] = ComputeSingleTokenDivergenceAndCe(
                                 zT, zS, dzS, targetTok, hasTargets, validTargets,
                                 numTokens, vocabSize, temperature, invTemp, klWeight, ceWeight,
-                                scratch.PT, scratch.QS);
+                                divergence, jsdBeta, scratch.PT, scratch.QS);
                             return scratch;
                         },
                         scratch =>
@@ -107,10 +153,10 @@ public static class DistillationLoss
                 ReadOnlySpan<float> zS = studentLogits.Slice(off, vocabSize);
                 Span<float> dzS = dStudentLogits.Slice(off, vocabSize);
                 int targetTok = hasTargets ? targetTokens[t] : -1;
-                totalLoss += ComputeSingleTokenKlAndCe(
+                totalLoss += ComputeSingleTokenDivergenceAndCe(
                     zT, zS, dzS, targetTok, hasTargets, validTargets,
                     numTokens, vocabSize, temperature, invTemp, klWeight, ceWeight,
-                    pT, qS);
+                    divergence, jsdBeta, pT, qS);
             }
             return totalLoss;
         }
@@ -121,6 +167,15 @@ public static class DistillationLoss
         }
     }
 
+    private static double LogSumExp2(double a, double b)
+    {
+        if (double.IsNegativeInfinity(a)) return b;
+        if (double.IsNegativeInfinity(b)) return a;
+        double hi = a >= b ? a : b;
+        double lo = a >= b ? b : a;
+        return hi + Log1p(Math.Exp(lo - hi));
+    }
+
     private static double Log1p(double x)
     {
         if (x == 0.0) return 0.0;
@@ -129,7 +184,7 @@ public static class DistillationLoss
         return Math.Log(u) * (x / (u - 1.0));
     }
 
-    private static double ComputeSingleTokenKlAndCe(
+    private static double ComputeSingleTokenDivergenceAndCe(
         ReadOnlySpan<float> zT,
         ReadOnlySpan<float> zS,
         Span<float> dzS,
@@ -142,6 +197,8 @@ public static class DistillationLoss
         double invTemp,
         double klWeight,
         double ceWeight,
+        DistillationDivergence divergence,
+        float jsdBeta,
         double[] pT,
         double[] qS)
     {
@@ -197,27 +254,110 @@ public static class DistillationLoss
         double logZOffsetS = Log1p(sumOtherS);
         double invSumT = 1.0 / (1.0 + sumOtherT);
         double invSumS = 1.0 / (1.0 + sumOtherS);
-        double klToken = 0.0;
-        double gradKlScale = klWeight * temperature / numTokens;
+        double divToken = 0.0;
+        double gradDivScale = klWeight * temperature / numTokens;
 
-        for (int v = 0; v < vocabSize; v++)
+        if (divergence == DistillationDivergence.ForwardKl)
         {
-            double pt = (v == argMaxT) ? invSumT : pT[v] * invSumT;
-            double qs = (v == argMaxS) ? invSumS : qS[v] * invSumS;
-            if (pt > 0.0)
+            for (int v = 0; v < vocabSize; v++)
             {
-                double logPt = (zT[v] * invTemp - maxT) - logZOffsetT;
-                double logQs = (zS[v] * invTemp - maxS) - logZOffsetS;
-                klToken += pt * (logPt - logQs);
+                double pt = (v == argMaxT) ? invSumT : pT[v] * invSumT;
+                double qs = (v == argMaxS) ? invSumS : qS[v] * invSumS;
+                if (pt > 0.0)
+                {
+                    double logPt = (zT[v] * invTemp - maxT) - logZOffsetT;
+                    double logQs = (zS[v] * invTemp - maxS) - logZOffsetS;
+                    divToken += pt * (logPt - logQs);
+                }
+
+                double diff = (v == argMaxS && v == argMaxT)
+                    ? (sumOtherT - sumOtherS) * invSumS * invSumT
+                    : (qs - pt);
+                dzS[v] = (float)(gradDivScale * diff);
+            }
+        }
+        else if (divergence == DistillationDivergence.ReverseKl)
+        {
+            // Pass 1: D_RKL(Q || P) = sum_v Q_v * (log Q_v - log P_v)
+            for (int v = 0; v < vocabSize; v++)
+            {
+                double qs = (v == argMaxS) ? invSumS : qS[v] * invSumS;
+                if (qs > 0.0)
+                {
+                    double logPt = (zT[v] * invTemp - maxT) - logZOffsetT;
+                    double logQs = (zS[v] * invTemp - maxS) - logZOffsetS;
+                    divToken += qs * (logQs - logPt);
+                }
             }
 
-            double diff = (v == argMaxS && v == argMaxT)
-                ? (sumOtherT - sumOtherS) * invSumS * invSumT
-                : (qs - pt);
-            dzS[v] = (float)(gradKlScale * diff);
+            // Pass 2: d(tau^2 * D_RKL) / d(zS_v) = tau * Q_v * ((log Q_v - log P_v) - D_RKL)
+            for (int v = 0; v < vocabSize; v++)
+            {
+                double qs = (v == argMaxS) ? invSumS : qS[v] * invSumS;
+                if (qs > 0.0)
+                {
+                    double logPt = (zT[v] * invTemp - maxT) - logZOffsetT;
+                    double logQs = (zS[v] * invTemp - maxS) - logZOffsetS;
+                    dzS[v] = (float)(gradDivScale * qs * ((logQs - logPt) - divToken));
+                }
+                else
+                {
+                    dzS[v] = 0.0f;
+                }
+            }
+        }
+        else
+        {
+            // Generalized beta-JSD: beta * KL(P || M) + (1 - beta) * KL(Q || M), M = beta * P + (1 - beta) * Q
+            // Degenerate endpoints beta=0 or beta=1 produce identically 0 JSD and 0 gradient.
+            double beta = jsdBeta;
+            double oneMinusBeta = 1.0 - beta;
+            if (beta <= 0.0 || oneMinusBeta <= 0.0)
+            {
+                dzS.Clear();
+            }
+            else
+            {
+                double logBeta = Math.Log(beta);
+                double logOneMinusBeta = Math.Log(oneMinusBeta);
+                double klPM = 0.0;
+                double klQM = 0.0;
+
+                for (int v = 0; v < vocabSize; v++)
+                {
+                    double pt = (v == argMaxT) ? invSumT : pT[v] * invSumT;
+                    double qs = (v == argMaxS) ? invSumS : qS[v] * invSumS;
+                    double logPt = (zT[v] * invTemp - maxT) - logZOffsetT;
+                    double logQs = (zS[v] * invTemp - maxS) - logZOffsetS;
+                    double logM = LogSumExp2(logBeta + logPt, logOneMinusBeta + logQs);
+
+                    if (pt > 0.0) klPM += pt * (logPt - logM);
+                    if (qs > 0.0) klQM += qs * (logQs - logM);
+                }
+
+                divToken = beta * klPM + oneMinusBeta * klQM;
+
+                // Exact gradient: d(tau^2 * JSD_beta) / d(zS_v) = tau * (1 - beta) * Q_v * ((log Q_v - log M_v) - KL(Q || M))
+                double jsdGradScale = gradDivScale * oneMinusBeta;
+                for (int v = 0; v < vocabSize; v++)
+                {
+                    double qs = (v == argMaxS) ? invSumS : qS[v] * invSumS;
+                    if (qs > 0.0)
+                    {
+                        double logPt = (zT[v] * invTemp - maxT) - logZOffsetT;
+                        double logQs = (zS[v] * invTemp - maxS) - logZOffsetS;
+                        double logM = LogSumExp2(logBeta + logPt, logOneMinusBeta + logQs);
+                        dzS[v] = (float)(jsdGradScale * qs * ((logQs - logM) - klQM));
+                    }
+                    else
+                    {
+                        dzS[v] = 0.0f;
+                    }
+                }
+            }
         }
 
-        double loss = klWeight * (temperature * (double)temperature / numTokens) * klToken;
+        double loss = klWeight * (temperature * (double)temperature / numTokens) * divToken;
 
         if (hasTargets && (uint)target < (uint)vocabSize)
         {

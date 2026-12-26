@@ -179,4 +179,102 @@ public sealed unsafe class DistillationAndStabilityTests
         Assert.True(bigLoss > 0f && float.IsFinite(bigLoss), $"HeadLoRA loss collapsed at large margin: {bigLoss}");
         Assert.True(gB[0] < 0f && float.IsFinite(gB[0]), $"Expected negative gB[0] pulling logit up, got {gB[0]}");
     }
+
+    [Theory]
+    [InlineData(DistillationDivergence.ForwardKl, 0.5f)]
+    [InlineData(DistillationDivergence.ReverseKl, 0.5f)]
+    [InlineData(DistillationDivergence.GeneralizedJsd, 0.25f)]
+    [InlineData(DistillationDivergence.GeneralizedJsd, 0.5f)]
+    [InlineData(DistillationDivergence.GeneralizedJsd, 0.75f)]
+    public void DistillationLoss_GkdDivergences_MatchFiniteDifferences_AndLargeMargin(
+        DistillationDivergence divergence,
+        float jsdBeta)
+    {
+        const int numTokens = 2;
+        const int vocab = 6;
+        float[] student = [1.2f, -0.4f, 0.7f, 0.1f, -1.1f, 0.3f, -0.2f, 1.5f, 0.4f, -0.8f, 0.9f, -0.1f];
+        float[] teacher = [0.8f, -0.2f, 1.1f, 0.0f, -0.9f, 0.5f, 0.1f, 1.2f, 0.6f, -0.4f, 0.5f, -0.3f];
+        int[] targets = [0, 4];
+        float[] dStudent = new float[numTokens * vocab];
+        float[] dummyGrad = new float[numTokens * vocab];
+
+        const float temp = 1.8f;
+        const float kdAlpha = 0.65f;
+        double loss = DistillationLoss.ComputeGkdLogitDivergenceAndCe(
+            student, teacher, targets, numTokens, vocab, temp, kdAlpha, dStudent, divergence, jsdBeta);
+        Assert.True(loss > 0.0 && double.IsFinite(loss));
+
+        const float eps = 1e-3f;
+        for (int i = 0; i < student.Length; i++)
+        {
+            float orig = student[i];
+            student[i] = orig + eps;
+            double lPlus = DistillationLoss.ComputeGkdLogitDivergenceAndCe(
+                student, teacher, targets, numTokens, vocab, temp, kdAlpha, dummyGrad, divergence, jsdBeta);
+            student[i] = orig - eps;
+            double lMinus = DistillationLoss.ComputeGkdLogitDivergenceAndCe(
+                student, teacher, targets, numTokens, vocab, temp, kdAlpha, dummyGrad, divergence, jsdBeta);
+            student[i] = orig;
+
+            double numGrad = (lPlus - lMinus) / (2.0 * eps);
+            Assert.True(
+                Math.Abs(numGrad - dStudent[i]) < 5e-4,
+                $"GKD {divergence} (beta={jsdBeta}) grad mismatch at {i}: num={numGrad:E6}, ana={dStudent[i]:E6}");
+        }
+
+        // Large-margin stability (+40 student vs +42 teacher)
+        float[] zS = [40f, 0f, 0f];
+        float[] zT = [42f, 0f, 0f];
+        int[] bigTarget = [0];
+        float[] dzBig = new float[3];
+        double bigLoss = DistillationLoss.ComputeGkdLogitDivergenceAndCe(
+            zS, zT, bigTarget, 1, 3, 1.0f, 0.5f, dzBig, divergence, jsdBeta);
+        Assert.True(bigLoss > 0.0 && double.IsFinite(bigLoss), $"GKD {divergence} collapsed at large margin: {bigLoss}");
+        Assert.True(dzBig[0] < 0f && float.IsFinite(dzBig[0]), $"Expected negative argmax gradient for {divergence}, got {dzBig[0]}");
+    }
+
+    [Fact]
+    public void DistillationLoss_GkdIdentities_AndValidation_Hold()
+    {
+        float[] a = [1.4f, -0.3f, 0.2f, 0.9f];
+        float[] b = [0.5f, 0.7f, -0.6f, 0.1f];
+        int[] ignoreTargets = [-100];
+        float[] g1 = new float[4];
+        float[] g2 = new float[4];
+
+        // Pure Reverse-KL(Q || P) == Pure Forward-KL(P || Q) when arguments swapped
+        double rkl = DistillationLoss.ComputeGkdLogitDivergenceAndCe(
+            a, b, ignoreTargets, 1, 4, 1.5f, 1.0f, g1, DistillationDivergence.ReverseKl);
+        double fklSwapped = DistillationLoss.ComputeGkdLogitDivergenceAndCe(
+            b, a, ignoreTargets, 1, 4, 1.5f, 1.0f, g2, DistillationDivergence.ForwardKl);
+        Assert.True(Math.Abs(rkl - fklSwapped) < 1e-6, $"ReverseKl(a,b)={rkl} != ForwardKl(b,a)={fklSwapped}");
+
+        // Symmetric JSD(beta=0.5): D_JSD(a, b) == D_JSD(b, a)
+        double jsdAb = DistillationLoss.ComputeGkdLogitDivergenceAndCe(
+            a, b, ignoreTargets, 1, 4, 1.5f, 1.0f, g1, DistillationDivergence.GeneralizedJsd, jsdBeta: 0.5f);
+        double jsdBa = DistillationLoss.ComputeGkdLogitDivergenceAndCe(
+            b, a, ignoreTargets, 1, 4, 1.5f, 1.0f, g2, DistillationDivergence.GeneralizedJsd, jsdBeta: 0.5f);
+        Assert.True(Math.Abs(jsdAb - jsdBa) < 1e-6, $"JSD(0.5) not symmetric: {jsdAb} vs {jsdBa}");
+
+        // Identical distributions yield zero divergence and zero gradient
+        double zeroRkl = DistillationLoss.ComputeGkdLogitDivergenceAndCe(
+            a, a, ignoreTargets, 1, 4, 1.0f, 1.0f, g1, DistillationDivergence.ReverseKl);
+        double zeroJsd = DistillationLoss.ComputeGkdLogitDivergenceAndCe(
+            a, a, ignoreTargets, 1, 4, 1.0f, 1.0f, g2, DistillationDivergence.GeneralizedJsd, jsdBeta: 0.5f);
+        Assert.True(Math.Abs(zeroRkl) < 1e-7);
+        Assert.True(Math.Abs(zeroJsd) < 1e-7);
+        for (int i = 0; i < 4; i++)
+        {
+            Assert.True(MathF.Abs(g1[i]) < 1e-6f);
+            Assert.True(MathF.Abs(g2[i]) < 1e-6f);
+        }
+
+        // Parameter validation
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            DistillationLoss.ComputeGkdLogitDivergenceAndCe(a, b, ignoreTargets, 1, 4, 0f, 1.0f, g1, DistillationDivergence.ReverseKl));
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            DistillationLoss.ComputeGkdLogitDivergenceAndCe(a, b, ignoreTargets, 1, 4, 1.0f, 1.0f, g1, DistillationDivergence.GeneralizedJsd, jsdBeta: -0.1f));
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            DistillationLoss.ComputeGkdLogitDivergenceAndCe(a, b, ignoreTargets, 1, 4, 1.0f, 1.0f, g1, DistillationDivergence.GeneralizedJsd, jsdBeta: 1.1f));
+    }
 }
