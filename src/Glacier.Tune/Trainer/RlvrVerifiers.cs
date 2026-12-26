@@ -720,13 +720,57 @@ public sealed partial class RlvrBuiltinVerifier : IRlvrVerifier
     {
         int depth = 0;
         char quote = '\0';
+        bool verbatim = false;
         for (int i = 0; i < code.Length; i++)
         {
             char c = code[i];
             if (quote != '\0')
             {
+                if (verbatim)
+                {
+                    if (c == '"')
+                    {
+                        if (i + 1 < code.Length && code[i + 1] == '"') { i++; continue; }
+                        quote = '\0';
+                        verbatim = false;
+                    }
+                    continue;
+                }
                 if (c == '\\' && i + 1 < code.Length) { i++; continue; }
                 if (c == quote) quote = '\0';
+                continue;
+            }
+            // Skip single-line // comments (which frequently contain apostrophes like "don't")
+            if (c == '/' && i + 1 < code.Length && code[i + 1] == '/')
+            {
+                i += 2;
+                while (i < code.Length && code[i] != '\n') i++;
+                continue;
+            }
+            // Skip multi-line /* ... */ comments
+            if (c == '/' && i + 1 < code.Length && code[i + 1] == '*')
+            {
+                i += 2;
+                bool closed = false;
+                while (i + 1 < code.Length)
+                {
+                    if (code[i] == '*' && code[i + 1] == '/')
+                    {
+                        i++;
+                        closed = true;
+                        break;
+                    }
+                    i++;
+                }
+                if (!closed) return false;
+                continue;
+            }
+            // C# verbatim strings @"..." (and $@"..." / @$"...")
+            if (c == '@' && i + 1 < code.Length && code[i + 1] == '"')
+            {
+                quote = '"';
+                verbatim = true;
+                i++;
                 continue;
             }
             if (c == '"' || c == '\'') { quote = c; continue; }
