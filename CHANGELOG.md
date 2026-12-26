@@ -1,5 +1,29 @@
 # Changelog
 
+## v1.15.0 (2026-12-26)
+
+- **Pure-C# Verifier-Guided RLVR (`PR #43`):** Added `RlvrTrainer` supporting Dr. GRPO length-unbiased mean-only advantage, DAPO asymmetric clip-higher (`0.20`/`0.28`) + zero-variance group filtering, optional GSPO sequence geometric-mean ratio clipping, and Schulman `k3` KL penalty.
+- **Verifier-Gated On-Policy GKD & Rollout Sampling:** Added `ForwardGkdLogitDistillationAndBackward` (Reverse-KL / Generalized beta-JSD), tiled per-token log-prob & weighted-NLL policy-gradient kernels in `FusedCrossEntropyLoss`, autoregressive rollout sampling (`GgufLoraModel.GenerateCompletion`), and Native-AOT `RlvrBuiltinVerifier` covering all 8 corpus verifier domains (C# Roslyn, Python runtime, HTML/CSS/JS DOM, HLSL DXC, FinalAnswer, ToolCall, UnifiedDiff, Regex).
+
+## v1.14.0 (2026-12-26)
+
+- **LoRA+ Asymmetric Learning Rates (`PR #41`):** Added `lr_B = lambda * lr_A` across `StatefulAdamW`, `TrainingArguments`, `DpoTrainingArguments`, `LoraTrainer`, and `DpoTrainer`.
+- **Quantized-Aware PiSSA Principal SVD Init:** Added `PissaInitializer` (`LoraInitMethod.Pissa`) with frozen zero-perturbation residual across CPU/CUDA/HIP/Metal 4, `SaveAdapter`/`LoadAdapter`, and exact `GgufMerger` fusion across Llama/Qwen/LFM3/Gemma 4/GDN.
+- **GKD Reverse-KL & Generalized Beta-JSD:** Added exact analytical logit distillation (`DistillationDivergence`, `ComputeGkdLogitDivergenceAndCe`).
+
+## v1.13.0 (2026-12-26)
+
+- **Native Apple Silicon Metal 4 GPU Training (`PR #39`):** Wired zero-copy UMA Metal 4 training into `GpuLoraEngine` (`GpuLoraBackend.Metal`, `GpuTarget.Metal`, `GpuTarget.Auto` on macOS) with all 31 MSL 3.1/4 training kernels (`F32`/`Q4_0`/`Q8_0`/`Q4_K`/`Q6_K` forward & backward GEMM, batched command-buffer encoding, RMSNorm, SwiGLU, NeoX RoPE, `<= 16.5 KiB` TG-mem FlashAttention-2, resident LoRA, and tiled CE) accelerating Llama/Qwen dense, LFM3, and Gemma 4 Dense SFT + DPO natively on Apple Silicon.
+
+## v1.12.0 (2026-12-25)
+
+- **Native Pure-C# Gemma 4 Dense (`E4B`/`12B`/`31B`) Training (`PR #37`):** Added `GeluGluKernel`, `Gemma4DenseBlock`, heterogeneous SWA/Global heads, intra-layer `K=V` and cross-layer Shared-KV backward, Direct PLE, sandwich post-norms, layer output scale, GPU-tiled softcapped LM-head CE, CUDA/HIP `GpuLoraEngine` offload, `GgufMerger` support, and native Gemma 4 turn formatting in `ChatMlDataset`.
+
+## v1.11.0 (2026-12-25)
+
+- **Native Pure-C# LFM3 / LFM2 Training (`PR #35`):** Added `Lfm3ShortConvBlock`, SWA attention, per-head `attn_gate`, sandwich post-norms, dotted projection adapter loading/merging (`GgufMerger`), and CUDA/HIP `GpuLoraEngine` support; aligned `Glacier.Inference 1.16.3`.
+- **Metal 4 Kernel Optimization & Hardening (`PR #29`, `PR #31`, `PR #33`):** Vectorized `gemm_f32_batch` with `float4` dot and cached `Q4_K` sub-block scales in threadgroup memory, hardened Metal encoder `EndEncoding` / `Q8_0`/`Q4_0` backward bounds / `rmsnorm_bwd` dim checks, and added Apple M6 Metal 4 v1.10.0 training kernel benchmark docs.
+
 ## v1.10.0 (2026-12-21)
 
 - **Apple Silicon Metal 4 LoRA & Backward Kernels:** Added `MetalLoraKernels.cs` and wired Metal 4 dispatch into `GpuLoraEngine.cs` (`gemm_f32_batch`, `gemm_q4_k_bwd`, `gemm_q8_0_bwd`, `rmsnorm_bwd`, `lora_proj_lr`, `ce_tile_stats`), with `MetalTuneBackendTests.cs`.
