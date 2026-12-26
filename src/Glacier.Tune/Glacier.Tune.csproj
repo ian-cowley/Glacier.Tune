@@ -14,7 +14,7 @@
 
     <!-- NuGet Package Properties -->
     <PackageId>Glacier.Tune</PackageId>
-    <Version>1.14.0</Version>
+    <Version>1.15.0</Version>
     <Authors>Ian Cowley</Authors>
     <Company>Glacier High-Performance Ecosystem</Company>
     <Description>Pure C# .NET 10 LLM fine-tuning, PEFT (LoRA / QLoRA), continual learning Sleep consolidation, pre-allocated MoE expansion, and model alignment engine. Direct GGUF zero-copy memory-mapping, zero-allocation Autograd backpropagation, and instant adapter fusion.</Description>
@@ -24,7 +24,8 @@
     <RepositoryType>git</RepositoryType>
     <PackageTags>llm;fine-tuning;lora;qlora;peft;gguf;qwen;deep-learning;csharp;net10;glacier;continual-learning;sleep;gkd;moe</PackageTags>
     <PackageReadmeFile>README.md</PackageReadmeFile>
-    <PackageReleaseNotes>v1.14.0: Added LoRA+ asymmetric learning rates (lr_B = lambda * lr_A in StatefulAdamW, TrainingArguments, DpoTrainingArguments, LoraTrainer, DpoTrainer), quantized-aware PiSSA principal SVD initialization (PissaInitializer, LoraInitMethod.Pissa, frozen zero-perturbation residual across CPU/CUDA/HIP/Metal 4, SaveAdapter/LoadAdapter, and exact GgufMerger fusion across Llama/Qwen/LFM3/Gemma 4/GDN), and GKD Reverse-KL &amp; Generalized beta-JSD exact analytical logit distillation (DistillationDivergence, ComputeGkdLogitDivergenceAndCe).
+    <PackageReleaseNotes>v1.15.0: Added pure-C# Verifier-Guided RLVR (RlvrTrainer: Dr. GRPO length-unbiased mean-only advantage, DAPO asymmetric clip-higher 0.20/0.28 + zero-variance group filtering, optional GSPO sequence geometric-mean ratio clipping, Schulman k3 KL penalty) + Verifier-Gated On-Policy GKD (ForwardGkdLogitDistillationAndBackward with Reverse-KL/Generalized beta-JSD), tiled per-token log-prob &amp; weighted-NLL policy-gradient kernels (FusedCrossEntropyLoss), autoregressive rollout sampling (GgufLoraModel.GenerateCompletion), and Native-AOT RlvrBuiltinVerifier covering all 8 corpus verifier domains (C# Roslyn, Python runtime, HTML/CSS/JS DOM, HLSL DXC, FinalAnswer, ToolCall, UnifiedDiff, Regex).
+v1.14.0: Added LoRA+ asymmetric learning rates (lr_B = lambda * lr_A in StatefulAdamW, TrainingArguments, DpoTrainingArguments, LoraTrainer, DpoTrainer), quantized-aware PiSSA principal SVD initialization (PissaInitializer, LoraInitMethod.Pissa, frozen zero-perturbation residual across CPU/CUDA/HIP/Metal 4, SaveAdapter/LoadAdapter, and exact GgufMerger fusion across Llama/Qwen/LFM3/Gemma 4/GDN), and GKD Reverse-KL &amp; Generalized beta-JSD exact analytical logit distillation (DistillationDivergence, ComputeGkdLogitDivergenceAndCe).
 v1.13.0: Wired native Apple Silicon Metal 4 zero-copy UMA GPU training into GpuLoraEngine (GpuLoraBackend.Metal, GpuTarget.Metal, GpuTarget.Auto on macOS) with all 31 MSL 3.1/4 training kernels (F32/Q4_0/Q8_0/Q4_K/Q6_K forward &amp; backward GEMM, batched command-buffer encoding, RMSNorm, SwiGLU, NeoX RoPE, &lt;=16.5 KiB TG-mem FlashAttention-2, resident LoRA, and tiled CE) accelerating Llama/Qwen dense, LFM3, and Gemma 4 Dense SFT + DPO natively on Apple Silicon.
 v1.12.0: Added native pure-C# Gemma 4 Dense (E4B/12B/31B) LoRA SFT + DPO + GgufMerger + CUDA/HIP GpuLoraEngine support (GeluGluKernel, Gemma4DenseBlock, heterogeneous SWA/Global heads, intra-layer K=V and cross-layer Shared-KV backward, Direct PLE, sandwich post-norms, layer output scale, GPU-tiled softcapped LM-head CE, and native Gemma 4 turn formatting in ChatMlDataset).
 v1.11.0: Added native pure-C# LFM3/LFM2 LoRA SFT + DPO + GgufMerger + CUDA/HIP GpuLoraEngine support (Lfm3ShortConvBlock, SWA attention, per-head attn_gate, sandwich post-norms, dotted projection adapter loading/merging); aligned Glacier.Inference 1.16.3.
