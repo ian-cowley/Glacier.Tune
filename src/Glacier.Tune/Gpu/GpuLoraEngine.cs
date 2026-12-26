@@ -138,6 +138,8 @@ public sealed unsafe partial class GpuLoraEngine : IDisposable
         public IntPtr DB;
         public IntPtr DGradA;
         public IntPtr DGradB;
+        public IntPtr DPissaA;
+        public IntPtr DPissaB;
         public nuint ABytes;
         public nuint BBytes;
     }
@@ -593,6 +595,8 @@ public sealed unsafe partial class GpuLoraEngine : IDisposable
                 FreeDev(kv.Value.DB);
                 FreeDev(kv.Value.DGradA);
                 FreeDev(kv.Value.DGradB);
+                FreeDev(kv.Value.DPissaA);
+                FreeDev(kv.Value.DPissaB);
             }
             _loraBuffers.Clear();
 

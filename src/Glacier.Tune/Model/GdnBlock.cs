@@ -175,6 +175,20 @@ public sealed unsafe class GdnBlock : ITuneBlock
         _upProj = new LoraAdapter(_hiddenDim, _ffnDim, config.Rank, config.Alpha, DeriveSeed(baseSeed, layerIndex, 6), target, HasTarget(config, "up_proj", "ffn_up"));
         _downProj = new LoraAdapter(_ffnDim, _hiddenDim, config.Rank, config.Alpha, DeriveSeed(baseSeed, layerIndex, 7), target, HasTarget(config, "down_proj", "ffn_down"));
 
+        if (config.InitMethod == LoraInitMethod.Pissa)
+        {
+            int iters = config.PissaPowerIterations;
+            int over = config.PissaOversampling;
+            _qkvProj.InitializePissa(_weights.QkvType, _weights.QkvWeight, DeriveSeed(baseSeed, layerIndex, 100), iters, over);
+            _attnGateProj.InitializePissa(_weights.AttnGateType, _weights.AttnGateWeight, DeriveSeed(baseSeed, layerIndex, 101), iters, over);
+            _alphaProj.InitializePissa(_weights.SsmAlphaType, _weights.SsmAlphaWeight, DeriveSeed(baseSeed, layerIndex, 102), iters, over);
+            _betaProj.InitializePissa(_weights.SsmBetaType, _weights.SsmBetaWeight, DeriveSeed(baseSeed, layerIndex, 103), iters, over);
+            _ssmOutProj.InitializePissa(_weights.SsmOutType, _weights.SsmOutWeight, DeriveSeed(baseSeed, layerIndex, 104), iters, over);
+            _gateProj.InitializePissa(_weights.FfnGateType, _weights.FfnGateWeight, DeriveSeed(baseSeed, layerIndex, 105), iters, over);
+            _upProj.InitializePissa(_weights.FfnUpType, _weights.FfnUpWeight, DeriveSeed(baseSeed, layerIndex, 106), iters, over);
+            _downProj.InitializePissa(_weights.FfnDownType, _weights.FfnDownWeight, DeriveSeed(baseSeed, layerIndex, 107), iters, over);
+        }
+
         RegisterAdapter(_qkvProj);
         RegisterAdapter(_attnGateProj);
         RegisterAdapter(_alphaProj);
@@ -267,14 +281,14 @@ public sealed unsafe class GdnBlock : ITuneBlock
     public int CountEnabledTensors()
     {
         int count = 0;
-        if (_qkvProj.IsEnabled) count += 2;
-        if (_attnGateProj.IsEnabled) count += 2;
-        if (_alphaProj.IsEnabled) count += 2;
-        if (_betaProj.IsEnabled) count += 2;
-        if (_ssmOutProj.IsEnabled) count += 2;
-        if (_gateProj.IsEnabled) count += 2;
-        if (_upProj.IsEnabled) count += 2;
-        if (_downProj.IsEnabled) count += 2;
+        count += TuneBlockSerialization.CountAdapterTensors(_qkvProj);
+        count += TuneBlockSerialization.CountAdapterTensors(_attnGateProj);
+        count += TuneBlockSerialization.CountAdapterTensors(_alphaProj);
+        count += TuneBlockSerialization.CountAdapterTensors(_betaProj);
+        count += TuneBlockSerialization.CountAdapterTensors(_ssmOutProj);
+        count += TuneBlockSerialization.CountAdapterTensors(_gateProj);
+        count += TuneBlockSerialization.CountAdapterTensors(_upProj);
+        count += TuneBlockSerialization.CountAdapterTensors(_downProj);
         return count;
     }
 

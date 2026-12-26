@@ -21,6 +21,7 @@ public sealed class StatefulAdamW : IOptimizer
     public const int FormatVersion = 1;
 
     private readonly IReadOnlyList<Tensor<float>> _parameters;
+    private readonly float[]? _lrMultipliers;
     private readonly float[][] _m;
     private readonly float[][] _v;
     private int _stepCount;
@@ -32,6 +33,7 @@ public sealed class StatefulAdamW : IOptimizer
     public float Eps { get; }
     public float WeightDecay { get; }
     public int StepCount => _stepCount;
+    public IReadOnlyList<float>? ParameterLrMultipliers => _lrMultipliers;
 
     public StatefulAdamW(
         IReadOnlyList<Tensor<float>> parameters,
@@ -39,7 +41,8 @@ public sealed class StatefulAdamW : IOptimizer
         float beta1 = 0.9f,
         float beta2 = 0.999f,
         float eps = 1e-8f,
-        float weightDecay = 0.01f)
+        float weightDecay = 0.01f,
+        IReadOnlyList<float>? parameterLrMultipliers = null)
     {
         _parameters = parameters ?? throw new ArgumentNullException(nameof(parameters));
         LearningRate = lr;
@@ -47,6 +50,21 @@ public sealed class StatefulAdamW : IOptimizer
         Beta2 = beta2;
         Eps = eps;
         WeightDecay = weightDecay;
+
+        if (parameterLrMultipliers != null)
+        {
+            if (parameterLrMultipliers.Count != _parameters.Count)
+                throw new ArgumentException($"Parameter LR multiplier count ({parameterLrMultipliers.Count}) must match parameter count ({_parameters.Count}).", nameof(parameterLrMultipliers));
+
+            _lrMultipliers = new float[_parameters.Count];
+            for (int i = 0; i < _parameters.Count; i++)
+            {
+                float mult = parameterLrMultipliers[i];
+                if (!float.IsFinite(mult) || mult < 0f)
+                    throw new ArgumentOutOfRangeException(nameof(parameterLrMultipliers), $"Parameter[{i}] LR multiplier must be finite and non-negative, got {mult}.");
+                _lrMultipliers[i] = mult;
+            }
+        }
 
         _m = new float[_parameters.Count][];
         _v = new float[_parameters.Count][];
@@ -68,11 +86,9 @@ public sealed class StatefulAdamW : IOptimizer
         _stepCount++;
         float bc1 = MathF.Max(1e-12f, 1.0f - MathF.Pow(Beta1, _stepCount));
         float bc2 = MathF.Max(1e-12f, 1.0f - MathF.Pow(Beta2, _stepCount));
-        float stepSize = LearningRate / bc1;
         float invBc2 = 1.0f / bc2;
         float oneMinusBeta1 = 1.0f - Beta1;
         float oneMinusBeta2 = 1.0f - Beta2;
-        float decayFactor = 1.0f - LearningRate * WeightDecay;
 
         for (int pIdx = 0; pIdx < _parameters.Count; pIdx++)
         {
@@ -81,6 +97,10 @@ public sealed class StatefulAdamW : IOptimizer
 
             int len = (int)param.ElementCount;
             if (len == 0) continue;
+
+            float effLr = _lrMultipliers != null ? LearningRate * _lrMultipliers[pIdx] : LearningRate;
+            float stepSize = effLr / bc1;
+            float decayFactor = 1.0f - effLr * WeightDecay;
 
             float* pW = param.DataPointer;
             float* pG = param.Grad.DataPointer;

@@ -164,6 +164,17 @@ public sealed unsafe class Lfm3ShortConvBlock : ITuneBlock
             DeriveSeed(baseSeed, layerIndex, 4), target,
             HasTarget(config, "down_proj", "ffn_down"));
 
+        if (config.InitMethod == LoraInitMethod.Pissa)
+        {
+            int iters = config.PissaPowerIterations;
+            int over = config.PissaOversampling;
+            _inProj.InitializePissa(_weights.ShortConvInProjType, _weights.ShortConvInProjWeight, DeriveSeed(baseSeed, layerIndex, 100), iters, over);
+            _outProj.InitializePissa(_weights.ShortConvOutProjType, _weights.ShortConvOutProjWeight, DeriveSeed(baseSeed, layerIndex, 101), iters, over);
+            _gateProj.InitializePissa(_weights.FfnGateType, _weights.FfnGateWeight, DeriveSeed(baseSeed, layerIndex, 102), iters, over);
+            _upProj.InitializePissa(_weights.FfnUpType, _weights.FfnUpWeight, DeriveSeed(baseSeed, layerIndex, 103), iters, over);
+            _downProj.InitializePissa(_weights.FfnDownType, _weights.FfnDownWeight, DeriveSeed(baseSeed, layerIndex, 104), iters, over);
+        }
+
         RegisterAdapter(_inProj);
         RegisterAdapter(_outProj);
         RegisterAdapter(_gateProj);
@@ -236,11 +247,11 @@ public sealed unsafe class Lfm3ShortConvBlock : ITuneBlock
     public int CountEnabledTensors()
     {
         int count = 0;
-        if (_inProj.IsEnabled) count += 2;
-        if (_outProj.IsEnabled) count += 2;
-        if (_gateProj.IsEnabled) count += 2;
-        if (_upProj.IsEnabled) count += 2;
-        if (_downProj.IsEnabled) count += 2;
+        count += TuneBlockSerialization.CountAdapterTensors(_inProj);
+        count += TuneBlockSerialization.CountAdapterTensors(_outProj);
+        count += TuneBlockSerialization.CountAdapterTensors(_gateProj);
+        count += TuneBlockSerialization.CountAdapterTensors(_upProj);
+        count += TuneBlockSerialization.CountAdapterTensors(_downProj);
         return count;
     }
 

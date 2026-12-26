@@ -53,13 +53,17 @@ public sealed class LoraTrainer : IDisposable
     {
         _model = model;
         _args = args;
+        float[]? lrMultipliers = _args.LoraPlusLrRatio != 1.0f
+            ? _model.GetLoraPlusLrMultipliers(_args.LoraPlusLrRatio)
+            : null;
         _optimizer = new StatefulAdamW(
             _model.TrainableParameters,
             lr: _args.LearningRate,
             beta1: _args.Beta1,
             beta2: _args.Beta2,
             eps: _args.Eps,
-            weightDecay: _args.WeightDecay);
+            weightDecay: _args.WeightDecay,
+            parameterLrMultipliers: lrMultipliers);
     }
 
     internal static string GetOptimizerStatePath(string adapterPath)

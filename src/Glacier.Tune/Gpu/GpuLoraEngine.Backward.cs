@@ -150,6 +150,10 @@ public sealed unsafe partial class GpuLoraEngine
             if (_metal != null)
             {
                 MetalDispatchLoraBackward(dX, dDY, dA, dB, dGradA, dGradB, dLr, dDXOut, seqLen, inFeatures, outFeatures, rank, scaling);
+                if (adapter.HasPissaResidual && dDXOut != IntPtr.Zero && state.DPissaA != IntPtr.Zero && state.DPissaB != IntPtr.Zero)
+                {
+                    MetalDispatchPissaResidualBackwardDx(dDY, state.DPissaA, state.DPissaB, dLr, dDXOut, seqLen, inFeatures, outFeatures, rank, -scaling);
+                }
                 return;
             }
 
@@ -239,6 +243,31 @@ public sealed unsafe partial class GpuLoraEngine
                     0, IntPtr.Zero,
                     (IntPtr)pDxArgs,
                     IntPtr.Zero), "LaunchKernel(tune_lora_bwd_dx)");
+
+                if (adapter.HasPissaResidual && state.DPissaA != IntPtr.Zero && state.DPissaB != IntPtr.Zero)
+                {
+                    IntPtr dPissaA = state.DPissaA;
+                    IntPtr dPissaB = state.DPissaB;
+                    float negScaling = -scaling;
+                    pDlrArgs[1] = &dPissaB;
+                    pDlrArgs[6] = &negScaling;
+                    _driver.Check(_driver.LaunchKernel(
+                        _fnLoraBwdDlr,
+                        (uint)rank, (uint)seqLen, 1,
+                        256, 1, 1,
+                        0, IntPtr.Zero,
+                        (IntPtr)pDlrArgs,
+                        IntPtr.Zero), "LaunchKernel(tune_pissa_bwd_dlr)");
+
+                    pDxArgs[1] = &dPissaA;
+                    _driver.Check(_driver.LaunchKernel(
+                        _fnLoraBwdDx,
+                        (uint)((inFeatures + 255) / 256), (uint)seqLen, 1,
+                        256, 1, 1,
+                        0, IntPtr.Zero,
+                        (IntPtr)pDxArgs,
+                        IntPtr.Zero), "LaunchKernel(tune_pissa_bwd_dx)");
+                }
             }
         }
     }

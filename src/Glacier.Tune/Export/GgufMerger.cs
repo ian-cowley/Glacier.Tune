@@ -304,7 +304,7 @@ public static unsafe class GgufMerger
                             for (int s = 0; s < slices.Count; s++)
                             {
                                 var sl = slices[s];
-                                float[] aArr = sl.Slot.A!;
+                                float[] aArr = sl.A;
                                 bool isAPeft = sl.IsAPeftRowMajor;
                                 if (isAPeft)
                                 {
@@ -324,7 +324,7 @@ public static unsafe class GgufMerger
                                 }
 
                                 var hA = GCHandle.Alloc(aArr, GCHandleType.Pinned);
-                                var hB = GCHandle.Alloc(sl.Slot.B!, GCHandleType.Pinned);
+                                var hB = GCHandle.Alloc(sl.B, GCHandleType.Pinned);
                                 pinnedSlices[s] = new PinnedRowSlice(
                                     sl.RowStart,
                                     sl.RowCount,
@@ -333,7 +333,8 @@ public static unsafe class GgufMerger
                                     hA.AddrOfPinnedObject(),
                                     hB.AddrOfPinnedObject(),
                                     isAPeft,
-                                    sl.IsBPeftRowMajor);
+                                    sl.IsBPeftRowMajor,
+                                    sl.ScaleSign);
                             }
 
                             try
@@ -356,7 +357,7 @@ public static unsafe class GgufMerger
                                             // 1. Dequantize base weight row r -> rowFloats[0 .. inDim - 1]
                                             QuantKernels.ExtractEmbedding(baseType, curBase, r, rowFloats, inDim);
 
-                                            // 2 & 3. Find covering LoRA slice (if any) and accumulate LoRA delta
+                                            // 2 & 3. Accumulate all covering LoRA/PiSSA slices for row r (+scaling*A*B, and -scaling*A0*B0 for PiSSA)
                                             for (int s = 0; s < pinnedSlices.Length; s++)
                                             {
                                                 var slice = pinnedSlices[s];
@@ -366,20 +367,21 @@ public static unsafe class GgufMerger
                                                     int sliceOutDim = slice.RowCount;
                                                     float* curA = (float*)slice.PtrA;
                                                     float* curB = (float*)slice.PtrB;
+                                                    float signedScaling = scaling * slice.ScaleSign;
 
                                                     if (slice.IsBPeftRowMajor)
                                                     {
                                                         float* bRow = curB + (long)localRow * rank;
                                                         for (int k = 0; k < rank; k++)
                                                         {
-                                                            b_r[k] = scaling * bRow[k];
+                                                            b_r[k] = signedScaling * bRow[k];
                                                         }
                                                     }
                                                     else
                                                     {
                                                         for (int k = 0; k < rank; k++)
                                                         {
-                                                            b_r[k] = scaling * curB[(long)k * sliceOutDim + localRow];
+                                                            b_r[k] = signedScaling * curB[(long)k * sliceOutDim + localRow];
                                                         }
                                                     }
 
@@ -387,7 +389,6 @@ public static unsafe class GgufMerger
                                                     {
                                                         rowFloats[c] += LoraKernels.DotSimd(b_r, curA + (long)c * rank, rank);
                                                     }
-                                                    break;
                                                 }
                                             }
 
@@ -1047,6 +1048,35 @@ public static unsafe class GgufMerger
         return false;
     }
 
+    private static void AppendSlotSlices(
+        List<RowSliceMerge> slices,
+        string tensorLabel,
+        int rowStart,
+        int rowCount,
+        AdapterSlot slot,
+        int inDim,
+        int rank)
+    {
+        ValidateAndResolveSlotLayout(tensorLabel, slot.A, slot.B, slot.InDim, slot.OutDim, inDim, rowCount, rank, out bool isAPeft, out bool isBPeft);
+        slices.Add(new RowSliceMerge(rowStart, rowCount, slot.A!, slot.B!, isAPeft, isBPeft, 1.0f));
+
+        if (slot.PissaA != null || slot.PissaB != null)
+        {
+            ValidateAndResolveSlotLayout(
+                tensorLabel + "[pissa]",
+                slot.PissaA,
+                slot.PissaB,
+                slot.PissaInDim,
+                slot.PissaOutDim,
+                inDim,
+                rowCount,
+                rank,
+                out bool isPissaAPeft,
+                out bool isPissaBPeft);
+            slices.Add(new RowSliceMerge(rowStart, rowCount, slot.PissaA!, slot.PissaB!, isPissaAPeft, isPissaBPeft, -1.0f));
+        }
+    }
+
     private static List<RowSliceMerge>? ResolveMergeSlices(GgufFile baseGguf, GgufTensorInfo t, ParsedLoraAdapter adapter)
     {
         if (!TryParseLayerName(t.Name, out int layer, out string rawProj) || layer < 0 || layer >= adapter.LayerCount)
@@ -1055,7 +1085,7 @@ public static unsafe class GgufMerger
         }
 
         string? canonical = CanonicalizeProjection(rawProj);
-        if (canonical != null && adapter.TryGetSlot(layer, canonical, out var directSlot) && (directSlot.A != null || directSlot.B != null))
+        if (canonical != null && adapter.TryGetSlot(layer, canonical, out var directSlot) && directSlot.HasAnyTensor)
         {
             if (t.DimensionsCount != 2)
             {
@@ -1063,16 +1093,17 @@ public static unsafe class GgufMerger
             }
             int inDim = (int)t.Dimensions[0];
             int outDim = (int)t.Dimensions[1];
-            ValidateAndResolveSlotLayout(t.Name, directSlot.A, directSlot.B, directSlot.InDim, directSlot.OutDim, inDim, outDim, adapter.Rank, out bool isAPeft, out bool isBPeft);
-            return [new RowSliceMerge(0, outDim, directSlot, isAPeft, isBPeft)];
+            var directSlices = new List<RowSliceMerge>(2);
+            AppendSlotSlices(directSlices, t.Name, 0, outDim, directSlot, inDim, adapter.Rank);
+            return directSlices;
         }
 
         // Composite / fused GGUF tensor handling
         if (rawProj == "attn_qkv" && !baseGguf.Tensors.ContainsKey($"blk.{layer}.ssm_out.weight"))
         {
-            bool hasQ = adapter.TryGetSlot(layer, "attn_q", out var qSlot) && (qSlot.A != null || qSlot.B != null);
-            bool hasK = adapter.TryGetSlot(layer, "attn_k", out var kSlot) && (kSlot.A != null || kSlot.B != null);
-            bool hasV = adapter.TryGetSlot(layer, "attn_v", out var vSlot) && (vSlot.A != null || vSlot.B != null);
+            bool hasQ = adapter.TryGetSlot(layer, "attn_q", out var qSlot) && qSlot.HasAnyTensor;
+            bool hasK = adapter.TryGetSlot(layer, "attn_k", out var kSlot) && kSlot.HasAnyTensor;
+            bool hasV = adapter.TryGetSlot(layer, "attn_v", out var vSlot) && vSlot.HasAnyTensor;
             if (!hasQ && !hasK && !hasV) return null;
 
             if (t.DimensionsCount != 2)
@@ -1094,29 +1125,17 @@ public static unsafe class GgufMerger
                 throw new NotSupportedException($"Cannot split fused full-attention '{t.Name}' (outDim={outDim}) into Q({qDim}/{2 * qDim})+K({kvDim})+V({kvDim}).");
             }
 
-            var slices = new List<RowSliceMerge>(3);
-            if (hasQ)
-            {
-                ValidateAndResolveSlotLayout(t.Name + "[q]", qSlot.A, qSlot.B, qSlot.InDim, qSlot.OutDim, inDim, qRows, adapter.Rank, out bool isAPeft, out bool isBPeft);
-                slices.Add(new RowSliceMerge(0, qRows, qSlot, isAPeft, isBPeft));
-            }
-            if (hasK)
-            {
-                ValidateAndResolveSlotLayout(t.Name + "[k]", kSlot.A, kSlot.B, kSlot.InDim, kSlot.OutDim, inDim, kvDim, adapter.Rank, out bool isAPeft, out bool isBPeft);
-                slices.Add(new RowSliceMerge(qRows, kvDim, kSlot, isAPeft, isBPeft));
-            }
-            if (hasV)
-            {
-                ValidateAndResolveSlotLayout(t.Name + "[v]", vSlot.A, vSlot.B, vSlot.InDim, vSlot.OutDim, inDim, kvDim, adapter.Rank, out bool isAPeft, out bool isBPeft);
-                slices.Add(new RowSliceMerge(qRows + kvDim, kvDim, vSlot, isAPeft, isBPeft));
-            }
+            var slices = new List<RowSliceMerge>(6);
+            if (hasQ) AppendSlotSlices(slices, t.Name + "[q]", 0, qRows, qSlot, inDim, adapter.Rank);
+            if (hasK) AppendSlotSlices(slices, t.Name + "[k]", qRows, kvDim, kSlot, inDim, adapter.Rank);
+            if (hasV) AppendSlotSlices(slices, t.Name + "[v]", qRows + kvDim, kvDim, vSlot, inDim, adapter.Rank);
             return slices;
         }
 
         if (rawProj == "attn_qkv_gate")
         {
-            bool hasQkv = adapter.TryGetSlot(layer, "attn_qkv", out var qkvSlot) && (qkvSlot.A != null || qkvSlot.B != null);
-            bool hasGate = adapter.TryGetSlot(layer, "attn_gate", out var gateSlot) && (gateSlot.A != null || gateSlot.B != null);
+            bool hasQkv = adapter.TryGetSlot(layer, "attn_qkv", out var qkvSlot) && qkvSlot.HasAnyTensor;
+            bool hasGate = adapter.TryGetSlot(layer, "attn_gate", out var gateSlot) && gateSlot.HasAnyTensor;
             if (!hasQkv && !hasGate) return null;
 
             if (t.DimensionsCount != 2)
@@ -1131,24 +1150,16 @@ public static unsafe class GgufMerger
                 throw new NotSupportedException($"Cannot split fused GDN '{t.Name}' (outDim={outDim}, nZ={nZ}).");
             }
 
-            var slices = new List<RowSliceMerge>(2);
-            if (hasQkv)
-            {
-                ValidateAndResolveSlotLayout(t.Name + "[qkv]", qkvSlot.A, qkvSlot.B, qkvSlot.InDim, qkvSlot.OutDim, inDim, nQkv, adapter.Rank, out bool isAPeft, out bool isBPeft);
-                slices.Add(new RowSliceMerge(0, nQkv, qkvSlot, isAPeft, isBPeft));
-            }
-            if (hasGate)
-            {
-                ValidateAndResolveSlotLayout(t.Name + "[gate]", gateSlot.A, gateSlot.B, gateSlot.InDim, gateSlot.OutDim, inDim, nZ, adapter.Rank, out bool isAPeft, out bool isBPeft);
-                slices.Add(new RowSliceMerge(nQkv, nZ, gateSlot, isAPeft, isBPeft));
-            }
+            var slices = new List<RowSliceMerge>(4);
+            if (hasQkv) AppendSlotSlices(slices, t.Name + "[qkv]", 0, nQkv, qkvSlot, inDim, adapter.Rank);
+            if (hasGate) AppendSlotSlices(slices, t.Name + "[gate]", nQkv, nZ, gateSlot, inDim, adapter.Rank);
             return slices;
         }
 
         if (rawProj is "ssm_beta_alpha" or "ssm_ba")
         {
-            bool hasBeta = adapter.TryGetSlot(layer, "ssm_beta", out var betaSlot) && (betaSlot.A != null || betaSlot.B != null);
-            bool hasAlpha = adapter.TryGetSlot(layer, "ssm_alpha", out var alphaSlot) && (alphaSlot.A != null || alphaSlot.B != null);
+            bool hasBeta = adapter.TryGetSlot(layer, "ssm_beta", out var betaSlot) && betaSlot.HasAnyTensor;
+            bool hasAlpha = adapter.TryGetSlot(layer, "ssm_alpha", out var alphaSlot) && alphaSlot.HasAnyTensor;
             if (!hasBeta && !hasAlpha) return null;
 
             if (t.DimensionsCount != 2)
@@ -1160,17 +1171,9 @@ public static unsafe class GgufMerger
             int nAlpha = outDim - nBeta;
             if (nBeta <= 0 || nAlpha <= 0) return null;
 
-            var slices = new List<RowSliceMerge>(2);
-            if (hasBeta)
-            {
-                ValidateAndResolveSlotLayout(t.Name + "[beta]", betaSlot.A, betaSlot.B, betaSlot.InDim, betaSlot.OutDim, inDim, nBeta, adapter.Rank, out bool isAPeft, out bool isBPeft);
-                slices.Add(new RowSliceMerge(0, nBeta, betaSlot, isAPeft, isBPeft));
-            }
-            if (hasAlpha)
-            {
-                ValidateAndResolveSlotLayout(t.Name + "[alpha]", alphaSlot.A, alphaSlot.B, alphaSlot.InDim, alphaSlot.OutDim, inDim, nAlpha, adapter.Rank, out bool isAPeft, out bool isBPeft);
-                slices.Add(new RowSliceMerge(nBeta, nAlpha, alphaSlot, isAPeft, isBPeft));
-            }
+            var slices = new List<RowSliceMerge>(4);
+            if (hasBeta) AppendSlotSlices(slices, t.Name + "[beta]", 0, nBeta, betaSlot, inDim, adapter.Rank);
+            if (hasAlpha) AppendSlotSlices(slices, t.Name + "[alpha]", nBeta, nAlpha, alphaSlot, inDim, adapter.Rank);
             return slices;
         }
 
@@ -1201,7 +1204,7 @@ public static unsafe class GgufMerger
         };
     }
 
-    private readonly record struct RowSliceMerge(int RowStart, int RowCount, AdapterSlot Slot, bool IsAPeftRowMajor, bool IsBPeftRowMajor);
+    private readonly record struct RowSliceMerge(int RowStart, int RowCount, float[] A, float[] B, bool IsAPeftRowMajor, bool IsBPeftRowMajor, float ScaleSign);
 
     private readonly record struct PinnedRowSlice(
         int RowStart,
@@ -1211,7 +1214,8 @@ public static unsafe class GgufMerger
         IntPtr PtrA,
         IntPtr PtrB,
         bool IsAPeftRowMajor,
-        bool IsBPeftRowMajor);
+        bool IsBPeftRowMajor,
+        float ScaleSign);
 
     private sealed class AdapterSlot
     {
@@ -1219,6 +1223,11 @@ public static unsafe class GgufMerger
         public float[]? B { get; set; }
         public int InDim { get; set; }
         public int OutDim { get; set; }
+        public float[]? PissaA { get; set; }
+        public float[]? PissaB { get; set; }
+        public int PissaInDim { get; set; }
+        public int PissaOutDim { get; set; }
+        public bool HasAnyTensor => A != null || B != null || PissaA != null || PissaB != null;
     }
 
     private sealed class ParsedLoraAdapter
@@ -1286,7 +1295,7 @@ public static unsafe class GgufMerger
                     string rawProjName = parts.Length == 5 ? parts[2] : string.Join('.', parts, 2, parts.Length - 4);
                     string? canonicalProj = CanonicalizeProjection(rawProjName);
                     string matrix = parts[^2];
-                    if (canonicalProj != null && (matrix == "lora_a" || matrix == "lora_b"))
+                    if (canonicalProj != null && (matrix is "lora_a" or "lora_b" or "pissa_a" or "pissa_b"))
                     {
                         float[] data = new float[elemCount];
                         fs.ReadExactly(MemoryMarshal.AsBytes(data.AsSpan()));
@@ -1303,10 +1312,20 @@ public static unsafe class GgufMerger
                             slot.A = data;
                             slot.InDim = dim0;
                         }
-                        else
+                        else if (matrix == "lora_b")
                         {
                             slot.B = data;
                             slot.OutDim = dim1;
+                        }
+                        else if (matrix == "pissa_a")
+                        {
+                            slot.PissaA = data;
+                            slot.PissaInDim = dim0;
+                        }
+                        else
+                        {
+                            slot.PissaB = data;
+                            slot.PissaOutDim = dim1;
                         }
                         continue;
                     }
