@@ -23,6 +23,12 @@ public sealed unsafe partial class GpuLoraEngine
         int batchSize,
         IntPtr hStream = default)
     {
+        if (_metal != null)
+        {
+            MetalDispatchGemmBwd(type, dDX, dDY, dW, kCols, mRows, batchSize);
+            return;
+        }
+
         IntPtr fn = type switch
         {
             GgufType.Q4_K => _fnGemmQ4KBwd,
@@ -46,7 +52,7 @@ public sealed unsafe partial class GpuLoraEngine
         pArgs[4] = &mRows;
         pArgs[5] = &batchSize;
 
-        _driver.MakeCurrent();
+        _driver!.MakeCurrent();
         _driver.Check(_driver.LaunchKernel(
             fn,
             gridX, gridY, 1,
@@ -59,6 +65,12 @@ public sealed unsafe partial class GpuLoraEngine
     public void LaunchSwigluBwd(IntPtr dDHidden, IntPtr dGate, IntPtr dUp, IntPtr dDGate, IntPtr dDUp, int size)
     {
         if (size <= 0) return;
+        if (_metal != null)
+        {
+            MetalDispatchSwigluBwd(dDHidden, dGate, dUp, dDGate, dDUp, size);
+            return;
+        }
+
         uint blockSize = 256;
         uint gridX = (uint)((size + 255) / 256);
 
@@ -70,7 +82,7 @@ public sealed unsafe partial class GpuLoraEngine
         pArgs[4] = &dDUp;
         pArgs[5] = &size;
 
-        _driver.MakeCurrent();
+        _driver!.MakeCurrent();
         _driver.Check(_driver.LaunchKernel(
             _fnSwigluBwd,
             gridX, 1, 1,
@@ -83,6 +95,12 @@ public sealed unsafe partial class GpuLoraEngine
     public void LaunchRmsNormBwd(IntPtr dDOut, IntPtr dX, IntPtr dWeight, IntPtr dDX, int seqLen, int dim, float eps)
     {
         if (seqLen <= 0 || dim <= 0) return;
+        if (_metal != null)
+        {
+            MetalDispatchRmsNormBwd(dDOut, dX, dWeight, dDX, seqLen, dim, eps);
+            return;
+        }
+
         uint blockSize = 256;
         uint gridX = (uint)seqLen;
 
@@ -95,7 +113,7 @@ public sealed unsafe partial class GpuLoraEngine
         pArgs[5] = &dim;
         pArgs[6] = &eps;
 
-        _driver.MakeCurrent();
+        _driver!.MakeCurrent();
         _driver.Check(_driver.LaunchKernel(
             _fnRmsNormBwd,
             gridX, 1, 1,
@@ -129,7 +147,13 @@ public sealed unsafe partial class GpuLoraEngine
             IntPtr dGradB = state.DGradB;
             IntPtr dLr = _dLoraTemp;
 
-            _driver.MakeCurrent();
+            if (_metal != null)
+            {
+                MetalDispatchLoraBackward(dX, dDY, dA, dB, dGradA, dGradB, dLr, dDXOut, seqLen, inFeatures, outFeatures, rank, scaling);
+                return;
+            }
+
+            _driver!.MakeCurrent();
 
             // 1. Recompute lowRank = X * A
             void** pProjArgs = stackalloc void*[6];
@@ -242,12 +266,12 @@ public sealed unsafe partial class GpuLoraEngine
                 ReallocScratch(ref _dScratchY, ref _scratchYCap, checked(bytesDY * 2));
             }
 
-            _driver.CopyToDevice(_dScratchX, (IntPtr)dXInput.DataPointer, bytesDX);
-            _driver.CopyToDevice(_dScratchY, (IntPtr)dY.DataPointer, bytesDY);
+            CopyHtoD(_dScratchX, (IntPtr)dXInput.DataPointer, bytesDX);
+            CopyHtoD(_dScratchY, (IntPtr)dY.DataPointer, bytesDY);
 
             LaunchGemmBwd(type, _dScratchX, _dScratchY, dW, inFeatures, outFeatures, seqLen);
 
-            _driver.CopyToHost((IntPtr)dXInput.DataPointer, _dScratchX, bytesDX);
+            CopyDtoH((IntPtr)dXInput.DataPointer, _dScratchX, bytesDX);
         }
     }
 
@@ -278,8 +302,8 @@ public sealed unsafe partial class GpuLoraEngine
                 ReallocScratch(ref _dScratchY, ref _scratchYCap, checked(tileLogitBytes * 2));
             }
 
-            _driver.CopyToDevice(_dFfnNormX, (IntPtr)pValidHidden, hiddenBytes);
-            _driver.CopyToDevice(_dCeTargetIds, (IntPtr)validTargetIds, (nuint)validCount * sizeof(int));
+            CopyHtoD(_dFfnNormX, (IntPtr)pValidHidden, hiddenBytes);
+            CopyHtoD(_dCeTargetIds, (IntPtr)validTargetIds, (nuint)validCount * sizeof(int));
 
             return RunVramCrossEntropyCore(
                 lmHeadType, hiddenDim, vocabSize, validCount, vocabTileSize,
@@ -316,15 +340,15 @@ public sealed unsafe partial class GpuLoraEngine
                 ReallocScratch(ref _dScratchY, ref _scratchYCap, checked(tileLogitBytes * 2));
             }
 
-            _driver.CopyToDevice(_dFfnNormX, (IntPtr)pValidHidden, hiddenBytes);
-            _driver.CopyToDevice(_dCeTargetIds, (IntPtr)validTargetIds, (nuint)validCount * sizeof(int));
-            _driver.Check(_driver.MemsetD8(_dFfnDownOut, 0, hiddenBytes), "MemsetD8(ceGradOut)");
+            CopyHtoD(_dFfnNormX, (IntPtr)pValidHidden, hiddenBytes);
+            CopyHtoD(_dCeTargetIds, (IntPtr)validTargetIds, (nuint)validCount * sizeof(int));
+            MemsetZero(_dFfnDownOut, hiddenBytes, "MemsetD8(ceGradOut)");
 
             float loss = RunVramCrossEntropyCore(
                 lmHeadType, hiddenDim, vocabSize, validCount, vocabTileSize,
                 computeGradients: true, gradScale: invValid);
 
-            _driver.CopyToHost((IntPtr)pValidGradOut, _dFfnDownOut, hiddenBytes);
+            CopyDtoH((IntPtr)pValidGradOut, _dFfnDownOut, hiddenBytes);
             return loss;
         }
     }
@@ -361,7 +385,7 @@ public sealed unsafe partial class GpuLoraEngine
                 GatherRowsDtoD(_dFfnNormX, finalNormOut.DevicePointer, validIndices, validCount, hiddenDim);
                 fixed (int* pTargets = validTargets)
                 {
-                    _driver.CopyToDevice(_dCeTargetIds, (IntPtr)pTargets, (nuint)validCount * sizeof(int));
+                    CopyHtoD(_dCeTargetIds, (IntPtr)pTargets, (nuint)validCount * sizeof(int));
                 }
 
                 return RunVramCrossEntropyCore(
@@ -412,9 +436,9 @@ public sealed unsafe partial class GpuLoraEngine
                 GatherRowsDtoD(_dFfnNormX, finalNormOut.DevicePointer, validIndices, validCount, hiddenDim);
                 fixed (int* pTargets = validTargets)
                 {
-                    _driver.CopyToDevice(_dCeTargetIds, (IntPtr)pTargets, (nuint)validCount * sizeof(int));
+                    CopyHtoD(_dCeTargetIds, (IntPtr)pTargets, (nuint)validCount * sizeof(int));
                 }
-                _driver.Check(_driver.MemsetD8(_dFfnDownOut, 0, hiddenBytes), "MemsetD8(ceGradOut)");
+                MemsetZero(_dFfnDownOut, hiddenBytes, "MemsetD8(ceGradOut)");
 
                 float loss = RunVramCrossEntropyCore(
                     lmHeadType, hiddenDim, vocabSize, validCount, vocabTileSize,
@@ -449,37 +473,37 @@ public sealed unsafe partial class GpuLoraEngine
 
     private void GatherRowsDtoD(IntPtr dDst, IntPtr dSrc, int[] indices, int validCount, int hiddenDim)
     {
-        _driver.MakeCurrent();
+        MakeDriverCurrent();
         nuint rowBytes = (nuint)((long)hiddenDim * sizeof(float));
         bool contiguous = validCount > 0 && indices[0] == 0 && indices[validCount - 1] == validCount - 1;
         if (contiguous)
         {
-            _driver.Check(_driver.MemcpyDtoD(dDst, dSrc, (nuint)validCount * rowBytes), "MemcpyDtoD(gather)");
+            CopyDtoD(dDst, dSrc, (nuint)validCount * rowBytes, "MemcpyDtoD(gather)");
             return;
         }
         for (int i = 0; i < validCount; i++)
         {
             IntPtr srcRow = dSrc + (nint)((long)indices[i] * hiddenDim * sizeof(float));
             IntPtr dstRow = dDst + (nint)((long)i * hiddenDim * sizeof(float));
-            _driver.Check(_driver.MemcpyDtoD(dstRow, srcRow, rowBytes), "MemcpyDtoD(gatherRow)");
+            CopyDtoD(dstRow, srcRow, rowBytes, "MemcpyDtoD(gatherRow)");
         }
     }
 
     private void ScatterRowsDtoD(IntPtr dDst, IntPtr dSrc, int[] indices, int validCount, int hiddenDim)
     {
-        _driver.MakeCurrent();
+        MakeDriverCurrent();
         nuint rowBytes = (nuint)((long)hiddenDim * sizeof(float));
         bool contiguous = validCount > 0 && indices[0] == 0 && indices[validCount - 1] == validCount - 1;
         if (contiguous)
         {
-            _driver.Check(_driver.MemcpyDtoD(dDst, dSrc, (nuint)validCount * rowBytes), "MemcpyDtoD(scatter)");
+            CopyDtoD(dDst, dSrc, (nuint)validCount * rowBytes, "MemcpyDtoD(scatter)");
             return;
         }
         for (int i = 0; i < validCount; i++)
         {
             IntPtr srcRow = dSrc + (nint)((long)i * hiddenDim * sizeof(float));
             IntPtr dstRow = dDst + (nint)((long)indices[i] * hiddenDim * sizeof(float));
-            _driver.Check(_driver.MemcpyDtoD(dstRow, srcRow, rowBytes), "MemcpyDtoD(scatterRow)");
+            CopyDtoD(dstRow, srcRow, rowBytes, "MemcpyDtoD(scatterRow)");
         }
     }
 
@@ -496,19 +520,29 @@ public sealed unsafe partial class GpuLoraEngine
         int numTiles = (vocabSize + actualTileSize - 1) / actualTileSize;
         int rowBytes = (int)GgufTypes.GetRowBytes(lmHeadType, hiddenDim);
 
-        _driver.MakeCurrent();
+        MakeDriverCurrent();
 
-        for (int tile = 0; tile < numTiles; tile++)
+        bool batchedPass1 = TryBeginMetalBatch();
+        try
         {
-            int vStart = tile * actualTileSize;
-            int vCount = Math.Min(actualTileSize, vocabSize - vStart);
-            IntPtr dTileW = _dLmHeadWeight + (nint)((long)vStart * rowBytes);
+            for (int tile = 0; tile < numTiles; tile++)
+            {
+                int vStart = tile * actualTileSize;
+                int vCount = Math.Min(actualTileSize, vocabSize - vStart);
+                IntPtr dTileW = _dLmHeadWeight + (nint)((long)vStart * rowBytes);
 
-            LaunchGemmBatch(lmHeadType, _dScratchY, _dFfnNormX, dTileW, hiddenDim, vCount, validCount);
-            LaunchCeTileStats(_dScratchY, _dCeTargetIds, vStart, vCount, validCount);
+                LaunchGemmBatch(lmHeadType, _dScratchY, _dFfnNormX, dTileW, hiddenDim, vCount, validCount);
+                LaunchCeTileStats(_dScratchY, _dCeTargetIds, vStart, vCount, validCount);
+            }
+
+            LaunchCeFinalizeLoss(validCount);
         }
-
-        LaunchCeFinalizeLoss(validCount);
+        catch
+        {
+            EndMetalBatch(batchedPass1, faulted: true);
+            throw;
+        }
+        EndMetalBatch(batchedPass1);
 
         float[] hostLosses = ArrayPool<float>.Shared.Rent(validCount);
         double totalLoss = 0.0;
@@ -516,7 +550,7 @@ public sealed unsafe partial class GpuLoraEngine
         {
             fixed (float* pLosses = hostLosses)
             {
-                _driver.CopyToHost((IntPtr)pLosses, _dCeLosses, (nuint)validCount * sizeof(float));
+                CopyDtoH((IntPtr)pLosses, _dCeLosses, (nuint)validCount * sizeof(float));
             }
             for (int i = 0; i < validCount; i++)
             {
@@ -530,27 +564,37 @@ public sealed unsafe partial class GpuLoraEngine
 
         if (computeGradients)
         {
-            for (int tile = 0; tile < numTiles; tile++)
+            bool batchedPass2 = TryBeginMetalBatch();
+            try
             {
-                int vStart = tile * actualTileSize;
-                int vCount = Math.Min(actualTileSize, vocabSize - vStart);
-                IntPtr dTileW = _dLmHeadWeight + (nint)((long)vStart * rowBytes);
-
-                if (numTiles > 1)
+                for (int tile = 0; tile < numTiles; tile++)
                 {
-                    LaunchGemmBatch(lmHeadType, _dScratchY, _dFfnNormX, dTileW, hiddenDim, vCount, validCount);
-                }
+                    int vStart = tile * actualTileSize;
+                    int vCount = Math.Min(actualTileSize, vocabSize - vStart);
+                    IntPtr dTileW = _dLmHeadWeight + (nint)((long)vStart * rowBytes);
 
-                LaunchCeWriteGrad(_dScratchY, _dCeTargetIds, vStart, vCount, validCount, gradScale);
-                LaunchGemmBwd(lmHeadType, _dFfnDownOut, _dScratchY, dTileW, hiddenDim, vCount, validCount);
+                    if (numTiles > 1)
+                    {
+                        LaunchGemmBatch(lmHeadType, _dScratchY, _dFfnNormX, dTileW, hiddenDim, vCount, validCount);
+                    }
+
+                    LaunchCeWriteGrad(_dScratchY, _dCeTargetIds, vStart, vCount, validCount, gradScale);
+                    LaunchGemmBwd(lmHeadType, _dFfnDownOut, _dScratchY, dTileW, hiddenDim, vCount, validCount);
+                }
             }
+            catch
+            {
+                EndMetalBatch(batchedPass2, faulted: true);
+                throw;
+            }
+            EndMetalBatch(batchedPass2);
         }
 
         return (float)(totalLoss / validCount);
     }
 
     /// <summary>
-    /// Computes one vocabulary tile of LM-head forward logits on GPU VRAM and copies the tile to host memory.
+    /// Computes one vocabulary tile of LM-head forward logits on GPU memory and copies the tile to host memory.
     /// Used when logit softcapping requires exact host-side tanh / chain-rule scaling between GPU tiles.
     /// </summary>
     public void ForwardLmHeadTile(
@@ -574,14 +618,14 @@ public sealed unsafe partial class GpuLoraEngine
             if (tileBytes > _scratchYCap)
                 ReallocScratch(ref _dScratchY, ref _scratchYCap, checked(tileBytes * 2));
 
-            _driver.CopyToDevice(_dScratchX, (IntPtr)pValidHidden, hiddenBytes);
+            CopyHtoD(_dScratchX, (IntPtr)pValidHidden, hiddenBytes);
             LaunchGemmBatch(lmHeadType, _dScratchY, _dScratchX, dTileW, hiddenDim, vCount, validCount);
-            _driver.CopyToHost((IntPtr)pTileLogitsOut, _dScratchY, tileBytes);
+            CopyDtoH((IntPtr)pTileLogitsOut, _dScratchY, tileBytes);
         }
     }
 
     /// <summary>
-    /// Accumulates one vocabulary tile of LM-head backward gradients on GPU VRAM into <paramref name="pValidGradAccum"/>.
+    /// Accumulates one vocabulary tile of LM-head backward gradients on GPU memory into <paramref name="pValidGradAccum"/>.
     /// </summary>
     public void AccumulateLmHeadTileBackward(
         GgufType lmHeadType,
@@ -604,15 +648,21 @@ public sealed unsafe partial class GpuLoraEngine
             if (tileBytes > _scratchYCap)
                 ReallocScratch(ref _dScratchY, ref _scratchYCap, checked(tileBytes * 2));
 
-            _driver.CopyToDevice(_dScratchY, (IntPtr)pTileGradIn, tileBytes);
-            _driver.CopyToDevice(_dScratchX, (IntPtr)pValidGradAccum, hiddenBytes);
+            CopyHtoD(_dScratchY, (IntPtr)pTileGradIn, tileBytes);
+            CopyHtoD(_dScratchX, (IntPtr)pValidGradAccum, hiddenBytes);
             LaunchGemmBwd(lmHeadType, _dScratchX, _dScratchY, dTileW, hiddenDim, vCount, validCount);
-            _driver.CopyToHost((IntPtr)pValidGradAccum, _dScratchX, hiddenBytes);
+            CopyDtoH((IntPtr)pValidGradAccum, _dScratchX, hiddenBytes);
         }
     }
 
     private void LaunchCeTileStats(IntPtr dTileLogits, IntPtr dTargetIds, int vStart, int vCount, int validCount)
     {
+        if (_metal != null)
+        {
+            MetalDispatchCeTileStats(dTileLogits, dTargetIds, vStart, vCount, validCount);
+            return;
+        }
+
         IntPtr dMax = _dCeMax;
         IntPtr dArgMax = _dCeArgMax;
         IntPtr dSumOther = _dCeSumOther;
@@ -629,7 +679,7 @@ public sealed unsafe partial class GpuLoraEngine
         pArgs[7] = &dSumOther;
         pArgs[8] = &dTargetLogits;
 
-        _driver.Check(_driver.LaunchKernel(
+        _driver!.Check(_driver.LaunchKernel(
             _fnCeTileStats,
             (uint)validCount, 1, 1,
             256, 1, 1,
@@ -640,6 +690,12 @@ public sealed unsafe partial class GpuLoraEngine
 
     private void LaunchCeFinalizeLoss(int validCount)
     {
+        if (_metal != null)
+        {
+            MetalDispatchCeFinalizeLoss(validCount);
+            return;
+        }
+
         IntPtr dMax = _dCeMax;
         IntPtr dSumOther = _dCeSumOther;
         IntPtr dTargetLogits = _dCeTargetLogits;
@@ -654,7 +710,7 @@ public sealed unsafe partial class GpuLoraEngine
         pArgs[4] = &dLosses;
         pArgs[5] = &validCount;
 
-        _driver.Check(_driver.LaunchKernel(
+        _driver!.Check(_driver.LaunchKernel(
             _fnCeFinalizeLoss,
             (uint)((validCount + 255) / 256), 1, 1,
             256, 1, 1,
@@ -665,6 +721,12 @@ public sealed unsafe partial class GpuLoraEngine
 
     private void LaunchCeWriteGrad(IntPtr dTileLogits, IntPtr dTargetIds, int vStart, int vCount, int validCount, float gradScale)
     {
+        if (_metal != null)
+        {
+            MetalDispatchCeWriteGrad(dTileLogits, dTargetIds, vStart, vCount, validCount, gradScale);
+            return;
+        }
+
         IntPtr dMax = _dCeMax;
         IntPtr dArgMax = _dCeArgMax;
         IntPtr dSumOther = _dCeSumOther;
@@ -682,7 +744,7 @@ public sealed unsafe partial class GpuLoraEngine
         pArgs[8] = &dInvDenom;
         pArgs[9] = &gradScale;
 
-        _driver.Check(_driver.LaunchKernel(
+        _driver!.Check(_driver.LaunchKernel(
             _fnCeWriteGrad,
             (uint)((vCount + 255) / 256), (uint)validCount, 1,
             256, 1, 1,
@@ -703,7 +765,16 @@ public sealed unsafe partial class GpuLoraEngine
         {
             EnsureAttnCapacity(seqLen, nHeadsQ, nHeadsKv, headDim);
 
-            int warp = Math.Max(32, _driver.WarpSize);
+            if (_metal != null)
+            {
+                MetalDispatchAttnTrainBwd(
+                    dDOut, dAttnOut, dQ, dK, dV, dLse,
+                    _dAttnD, dDq, dDk, dDv,
+                    seqLen, nHeadsQ, nHeadsKv, headDim, scale);
+                return;
+            }
+
+            int warp = Math.Max(32, _driver!.WarpSize);
             uint blockSize = (uint)(((headDim + warp - 1) / warp) * warp);
             int bc = AttnTileBc(headDim);
             uint sharedMemBytes = (uint)(2 * bc * headDim * sizeof(float));
@@ -803,23 +874,33 @@ public sealed unsafe partial class GpuLoraEngine
                 ReallocScratch(ref _dScratchX, ref _scratchXCap, checked(qBytes * 2));
             }
 
-            _driver.CopyToDevice(_dAttnOut, (IntPtr)attnOut.DataPointer, qBytes);
-            _driver.CopyToDevice(_dScratchX, (IntPtr)dAttnOut.DataPointer, qBytes);
-            _driver.CopyToDevice(_dQBuf, (IntPtr)q.DataPointer, qBytes);
-            _driver.CopyToDevice(_dKBuf, (IntPtr)k.DataPointer, kvBytes);
-            _driver.CopyToDevice(_dVBuf, (IntPtr)v.DataPointer, kvBytes);
-            _driver.CopyToDevice(_dAttnLse, (IntPtr)attnLse.DataPointer, lseBytes);
+            CopyHtoD(_dAttnOut, (IntPtr)attnOut.DataPointer, qBytes);
+            CopyHtoD(_dScratchX, (IntPtr)dAttnOut.DataPointer, qBytes);
+            CopyHtoD(_dQBuf, (IntPtr)q.DataPointer, qBytes);
+            CopyHtoD(_dKBuf, (IntPtr)k.DataPointer, kvBytes);
+            CopyHtoD(_dVBuf, (IntPtr)v.DataPointer, kvBytes);
+            CopyHtoD(_dAttnLse, (IntPtr)attnLse.DataPointer, lseBytes);
 
-            LaunchAttnTrainBwd(
-                _dScratchX, _dAttnOut, _dQBuf, _dKBuf, _dVBuf, _dAttnLse,
-                _dDq, _dDk, _dDv,
-                seqLen, nHeadsQ, nHeadsKv, headDim, scale);
+            bool batched = TryBeginMetalBatch();
+            try
+            {
+                LaunchAttnTrainBwd(
+                    _dScratchX, _dAttnOut, _dQBuf, _dKBuf, _dVBuf, _dAttnLse,
+                    _dDq, _dDk, _dDv,
+                    seqLen, nHeadsQ, nHeadsKv, headDim, scale);
 
-            LaunchRopeBatch(_dDq, _dDk, nHeadsQ, nHeadsKv, headDim, seqLen, ropeFreqBase, -1.0f);
+                LaunchRopeBatch(_dDq, _dDk, nHeadsQ, nHeadsKv, headDim, seqLen, ropeFreqBase, -1.0f);
+            }
+            catch
+            {
+                EndMetalBatch(batched, faulted: true);
+                throw;
+            }
+            EndMetalBatch(batched);
 
-            _driver.CopyToHost((IntPtr)dq.DataPointer, _dDq, qBytes);
-            _driver.CopyToHost((IntPtr)dk.DataPointer, _dDk, kvBytes);
-            _driver.CopyToHost((IntPtr)dv.DataPointer, _dDv, kvBytes);
+            CopyDtoH((IntPtr)dq.DataPointer, _dDq, qBytes);
+            CopyDtoH((IntPtr)dk.DataPointer, _dDk, kvBytes);
+            CopyDtoH((IntPtr)dv.DataPointer, _dDv, kvBytes);
         }
     }
 }

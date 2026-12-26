@@ -101,21 +101,33 @@ public sealed unsafe class AutogradScratchWorkspace : IDisposable
 
     public AutogradScratchWorkspace(int maxSeqLen, int hiddenDim, int ffnDim, int nHeadsQ, int nHeadsKv, int headDim)
     {
+        ValidateDimensions(maxSeqLen, hiddenDim, ffnDim, nHeadsQ, nHeadsKv, headDim, out _, out _);
         _inner = new Glacier.Tensor.Autograd.AutogradScratchWorkspace(maxSeqLen, hiddenDim, ffnDim, nHeadsQ, nHeadsKv, headDim);
         s_instances.Add(new WeakReference<AutogradScratchWorkspace>(this));
     }
 
-    public void EnsureCapacity(int seqLen, int hiddenDim, int ffnDim, int nHeadsQ, int nHeadsKv, int headDim)
+    private static void ValidateDimensions(int seqLen, int hiddenDim, int ffnDim, int nHeadsQ, int nHeadsKv, int headDim, out int qDim, out int kvDim)
     {
-        ObjectDisposedException.ThrowIf(IsDisposed, this);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(seqLen);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(hiddenDim);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(ffnDim);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(nHeadsQ);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(nHeadsKv);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(headDim);
-        _ = checked(nHeadsQ * headDim);
-        _ = checked(nHeadsKv * headDim);
+        qDim = checked(nHeadsQ * headDim);
+        kvDim = checked(nHeadsKv * headDim);
+        // Wrap() requires Span<float>-addressable element counts (<= int.MaxValue); rejecting overflow
+        // before native allocation also prevents multi-terabyte overcommit + memset OOM-kills on macOS/Linux.
+        _ = checked(seqLen * hiddenDim);
+        _ = checked(seqLen * ffnDim);
+        _ = checked(seqLen * qDim);
+        _ = checked(seqLen * kvDim);
+    }
+
+    public void EnsureCapacity(int seqLen, int hiddenDim, int ffnDim, int nHeadsQ, int nHeadsKv, int headDim)
+    {
+        ObjectDisposedException.ThrowIf(IsDisposed, this);
+        ValidateDimensions(seqLen, hiddenDim, ffnDim, nHeadsQ, nHeadsKv, headDim, out _, out _);
 
         if (!HasValidBuffers)
         {
@@ -252,17 +264,25 @@ public sealed unsafe class AutogradScratchWorkspace : IDisposable
         }
     }
 
-    public AutogradScratchWorkspace(int maxSeqLen, int hiddenDim, int ffnDim, int nHeadsQ, int nHeadsKv, int headDim)
+    private static void ValidateDimensions(int seqLen, int hiddenDim, int ffnDim, int nHeadsQ, int nHeadsKv, int headDim, out int qDim, out int kvDim)
     {
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxSeqLen);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(seqLen);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(hiddenDim);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(ffnDim);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(nHeadsQ);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(nHeadsKv);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(headDim);
+        qDim = checked(nHeadsQ * headDim);
+        kvDim = checked(nHeadsKv * headDim);
+        _ = checked(seqLen * hiddenDim);
+        _ = checked(seqLen * ffnDim);
+        _ = checked(seqLen * qDim);
+        _ = checked(seqLen * kvDim);
+    }
 
-        int qDim = checked(nHeadsQ * headDim);
-        int kvDim = checked(nHeadsKv * headDim);
+    public AutogradScratchWorkspace(int maxSeqLen, int hiddenDim, int ffnDim, int nHeadsQ, int nHeadsKv, int headDim)
+    {
+        ValidateDimensions(maxSeqLen, hiddenDim, ffnDim, nHeadsQ, nHeadsKv, headDim, out int qDim, out int kvDim);
         Allocate(maxSeqLen, hiddenDim, ffnDim, qDim, kvDim);
         s_instances.Add(new WeakReference<AutogradScratchWorkspace>(this));
     }
@@ -275,15 +295,7 @@ public sealed unsafe class AutogradScratchWorkspace : IDisposable
     public void EnsureCapacity(int seqLen, int hiddenDim, int ffnDim, int nHeadsQ, int nHeadsKv, int headDim)
     {
         ObjectDisposedException.ThrowIf(IsDisposed, this);
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(seqLen);
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(hiddenDim);
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(ffnDim);
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(nHeadsQ);
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(nHeadsKv);
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(headDim);
-
-        int qDim = checked(nHeadsQ * headDim);
-        int kvDim = checked(nHeadsKv * headDim);
+        ValidateDimensions(seqLen, hiddenDim, ffnDim, nHeadsQ, nHeadsKv, headDim, out int qDim, out int kvDim);
 
         if (seqLen > _maxSeqLen || hiddenDim > _hiddenDim || ffnDim > _ffnDim || qDim > _qDim || kvDim > _kvDim || !HasValidBuffers)
         {

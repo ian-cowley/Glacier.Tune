@@ -11,13 +11,58 @@ using Glacier.Tune.Model;
 public sealed unsafe partial class GpuLoraEngine
 {
     private GpuDeviceType ResolveBufferDeviceType() =>
-        _driver.IsHip
-            ? (_driver.ArchString.StartsWith("gfx115", StringComparison.OrdinalIgnoreCase)
-                ? GpuDeviceType.AmdIntegratedApu
-                : GpuDeviceType.AmdDiscrete)
-            : GpuDeviceType.NvidiaDiscrete;
+        _metal != null
+            ? GpuDeviceType.AppleSiliconMetal
+            : (_driver!.IsHip
+                ? (_driver.ArchString.StartsWith("gfx115", StringComparison.OrdinalIgnoreCase)
+                    ? GpuDeviceType.AmdIntegratedApu
+                    : GpuDeviceType.AmdDiscrete)
+                : GpuDeviceType.NvidiaDiscrete);
 
     private readonly object _lifecycleLock = new();
+
+    private IntPtr AllocDevice(nuint bytes) =>
+        _metal != null ? _metal.AllocateDevice(bytes) : _driver!.AllocateDevice(bytes);
+
+    private void FreeDev(IntPtr ptr)
+    {
+        if (ptr == IntPtr.Zero) return;
+        if (_metal != null) _metal.FreeDevice(ptr);
+        else _driver?.FreeDevice(ptr);
+    }
+
+    private void CopyHtoD(IntPtr dst, IntPtr src, nuint bytes)
+    {
+        if (bytes == 0) return;
+        if (_metal != null) _metal.CopyToDevice(dst, src, bytes);
+        else _driver!.CopyToDevice(dst, src, bytes);
+    }
+
+    private void CopyDtoH(IntPtr dst, IntPtr src, nuint bytes)
+    {
+        if (bytes == 0) return;
+        if (_metal != null) _metal.CopyToHost(dst, src, bytes);
+        else _driver!.CopyToHost(dst, src, bytes);
+    }
+
+    private void CopyDtoD(IntPtr dst, IntPtr src, nuint bytes, string op)
+    {
+        if (bytes == 0) return;
+        if (_metal != null) _metal.CopyDeviceToDevice(dst, src, bytes);
+        else _driver!.Check(_driver.MemcpyDtoD(dst, src, bytes), op);
+    }
+
+    private void MemsetZero(IntPtr dst, nuint bytes, string op)
+    {
+        if (bytes == 0) return;
+        if (_metal != null) _metal.Memset(dst, 0, bytes);
+        else _driver!.Check(_driver.MemsetD8(dst, 0, bytes), op);
+    }
+
+    private void MakeDriverCurrent()
+    {
+        _driver?.MakeCurrent();
+    }
 
     public DeviceResidentTensor<float> AllocateResident(params ReadOnlySpan<int> shape)
     {
@@ -27,8 +72,8 @@ public sealed unsafe partial class GpuLoraEngine
         int elemCount = checked((int)elemCountLong);
         nuint bytes = checked((nuint)(elemCountLong * sizeof(float)));
 
-        _driver.MakeCurrent();
-        IntPtr dPtr = _driver.AllocateDevice(bytes);
+        MakeDriverCurrent();
+        IntPtr dPtr = AllocDevice(bytes);
         var buf = new GpuBuffer<float>(
             dPtr,
             (ulong)dPtr,
@@ -38,9 +83,9 @@ public sealed unsafe partial class GpuLoraEngine
             {
                 lock (_lifecycleLock)
                 {
-                    if (_disposed || _driver.Handle == IntPtr.Zero) return;
-                    _driver.MakeCurrent();
-                    _driver.FreeDevice(ptr);
+                    if (_disposed || (_metal == null && (_driver == null || _driver.Handle == IntPtr.Zero))) return;
+                    MakeDriverCurrent();
+                    FreeDev(ptr);
                 }
             });
         return new DeviceResidentTensor<float>(buf, s, Shape8.ComputeContiguousStrides(in s), 0);
@@ -51,7 +96,7 @@ public sealed unsafe partial class GpuLoraEngine
         ObjectDisposedException.ThrowIf(_disposed, this);
         var s = new Shape8(shape);
         int elemCount = checked((int)s.ElementCount);
-        _driver.MakeCurrent();
+        MakeDriverCurrent();
         var buf = new GpuBuffer<float>(
             dPtr,
             (ulong)dPtr,
@@ -65,11 +110,11 @@ public sealed unsafe partial class GpuLoraEngine
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentNullException.ThrowIfNull(tensor);
-        _driver.MakeCurrent();
+        MakeDriverCurrent();
         nuint bytes = checked((nuint)((long)tensor.ElementCount * sizeof(float)));
         if (bytes > 0)
         {
-            _driver.Check(_driver.MemsetD8(tensor.DevicePointer, 0, bytes), "MemsetD8(ZeroResident)");
+            MemsetZero(tensor.DevicePointer, bytes, "MemsetD8(ZeroResident)");
         }
     }
 
@@ -80,8 +125,8 @@ public sealed unsafe partial class GpuLoraEngine
         nuint bytes = checked((nuint)((long)dst.ElementCount * sizeof(float)));
         if (bytes > 0)
         {
-            _driver.MakeCurrent();
-            _driver.CopyToDevice(dst.DevicePointer, (IntPtr)pSrc, bytes);
+            MakeDriverCurrent();
+            CopyHtoD(dst.DevicePointer, (IntPtr)pSrc, bytes);
         }
     }
 
@@ -92,15 +137,15 @@ public sealed unsafe partial class GpuLoraEngine
         nuint bytes = checked((nuint)((long)src.ElementCount * sizeof(float)));
         if (bytes > 0)
         {
-            _driver.MakeCurrent();
-            _driver.CopyToHost((IntPtr)pDst, src.DevicePointer, bytes);
+            MakeDriverCurrent();
+            CopyDtoH((IntPtr)pDst, src.DevicePointer, bytes);
         }
     }
 
     public void BeginResidentStep(IEnumerable<LoraAdapter> adapters)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        _driver.MakeCurrent();
+        MakeDriverCurrent();
         lock (_scratchLock)
         {
             foreach (var adapter in adapters)
@@ -117,17 +162,17 @@ public sealed unsafe partial class GpuLoraEngine
                     IntPtr dGradB = IntPtr.Zero;
                     try
                     {
-                        dA = _driver.AllocateDevice(aBytes);
-                        dB = _driver.AllocateDevice(bBytes);
-                        dGradA = _driver.AllocateDevice(aBytes);
-                        dGradB = _driver.AllocateDevice(bBytes);
+                        dA = AllocDevice(aBytes);
+                        dB = AllocDevice(bBytes);
+                        dGradA = AllocDevice(aBytes);
+                        dGradB = AllocDevice(bBytes);
                     }
                     catch
                     {
-                        if (dGradB != IntPtr.Zero) _driver.FreeDevice(dGradB);
-                        if (dGradA != IntPtr.Zero) _driver.FreeDevice(dGradA);
-                        if (dB != IntPtr.Zero) _driver.FreeDevice(dB);
-                        if (dA != IntPtr.Zero) _driver.FreeDevice(dA);
+                        if (dGradB != IntPtr.Zero) FreeDev(dGradB);
+                        if (dGradA != IntPtr.Zero) FreeDev(dGradA);
+                        if (dB != IntPtr.Zero) FreeDev(dB);
+                        if (dA != IntPtr.Zero) FreeDev(dA);
                         throw;
                     }
 
@@ -143,10 +188,10 @@ public sealed unsafe partial class GpuLoraEngine
                     _loraBuffers[adapter] = state;
                 }
 
-                _driver.CopyToDevice(state.DA, (IntPtr)adapter.AdapterA.DataPointer, aBytes);
-                _driver.CopyToDevice(state.DB, (IntPtr)adapter.AdapterB.DataPointer, bBytes);
-                _driver.Check(_driver.MemsetD8(state.DGradA, 0, aBytes), "MemsetD8(dGradA)");
-                _driver.Check(_driver.MemsetD8(state.DGradB, 0, bBytes), "MemsetD8(dGradB)");
+                CopyHtoD(state.DA, (IntPtr)adapter.AdapterA.DataPointer, aBytes);
+                CopyHtoD(state.DB, (IntPtr)adapter.AdapterB.DataPointer, bBytes);
+                MemsetZero(state.DGradA, aBytes, "MemsetD8(dGradA)");
+                MemsetZero(state.DGradB, bBytes, "MemsetD8(dGradB)");
             }
         }
     }
@@ -154,7 +199,7 @@ public sealed unsafe partial class GpuLoraEngine
     public void EndResidentStep(IEnumerable<LoraAdapter> adapters)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        _driver.MakeCurrent();
+        MakeDriverCurrent();
 
         int maxElems = 0;
         foreach (var adapter in adapters)
@@ -178,12 +223,12 @@ public sealed unsafe partial class GpuLoraEngine
 
                         if (adapter.AdapterA.Grad != null)
                         {
-                            _driver.CopyToHost((IntPtr)pScratch, state.DGradA, state.ABytes);
+                            CopyDtoH((IntPtr)pScratch, state.DGradA, state.ABytes);
                             AddSpan(adapter.AdapterA.Grad.DataPointer, pScratch, (int)adapter.AdapterA.ElementCount);
                         }
                         if (adapter.AdapterB.Grad != null)
                         {
-                            _driver.CopyToHost((IntPtr)pScratch, state.DGradB, state.BBytes);
+                            CopyDtoH((IntPtr)pScratch, state.DGradB, state.BBytes);
                             AddSpan(adapter.AdapterB.Grad.DataPointer, pScratch, (int)adapter.AdapterB.ElementCount);
                         }
                     }
@@ -211,14 +256,14 @@ public sealed unsafe partial class GpuLoraEngine
         cap = 0;
         if (old != IntPtr.Zero)
         {
-            _driver.FreeDevice(old);
+            FreeDev(old);
         }
     }
 
     private void ReallocScratch(ref IntPtr ptr, ref nuint cap, nuint newCap)
     {
         FreeAndZero(ref ptr, ref cap);
-        IntPtr next = _driver.AllocateDevice(newCap);
+        IntPtr next = AllocDevice(newCap);
         ptr = next;
         cap = newCap;
     }
@@ -247,23 +292,24 @@ public sealed unsafe partial class GpuLoraEngine
         IntPtr oldLosses = _dCeLosses; _dCeLosses = IntPtr.Zero;
         IntPtr oldTargetIds = _dCeTargetIds; _dCeTargetIds = IntPtr.Zero;
 
-        _driver.FreeDevice(oldMax);
-        _driver.FreeDevice(oldArgMax);
-        _driver.FreeDevice(oldSumOther);
-        _driver.FreeDevice(oldTargetLogits);
-        _driver.FreeDevice(oldInvDenom);
-        _driver.FreeDevice(oldLosses);
-        _driver.FreeDevice(oldTargetIds);
+        FreeDev(oldMax);
+        FreeDev(oldArgMax);
+        FreeDev(oldSumOther);
+        FreeDev(oldTargetLogits);
+        FreeDev(oldInvDenom);
+        FreeDev(oldLosses);
+        FreeDev(oldTargetIds);
 
         int newCap = checked(cap * 2);
         nuint c = (nuint)newCap;
-        _dCeMax = _driver.AllocateDevice(checked(c * sizeof(float)));
-        _dCeArgMax = _driver.AllocateDevice(checked(c * sizeof(int)));
-        _dCeSumOther = _driver.AllocateDevice(checked(c * sizeof(double)));
-        _dCeTargetLogits = _driver.AllocateDevice(checked(c * sizeof(float)));
-        _dCeInvDenom = _driver.AllocateDevice(checked(c * sizeof(double)));
-        _dCeLosses = _driver.AllocateDevice(checked(c * sizeof(float)));
-        _dCeTargetIds = _driver.AllocateDevice(checked(c * sizeof(int)));
+        nuint accumElemSize = (nuint)(IsMetal ? sizeof(float) : sizeof(double));
+        _dCeMax = AllocDevice(checked(c * sizeof(float)));
+        _dCeArgMax = AllocDevice(checked(c * sizeof(int)));
+        _dCeSumOther = AllocDevice(checked(c * accumElemSize));
+        _dCeTargetLogits = AllocDevice(checked(c * sizeof(float)));
+        _dCeInvDenom = AllocDevice(checked(c * accumElemSize));
+        _dCeLosses = AllocDevice(checked(c * sizeof(float)));
+        _dCeTargetIds = AllocDevice(checked(c * sizeof(int)));
         _ceTokenCap = newCap;
     }
 

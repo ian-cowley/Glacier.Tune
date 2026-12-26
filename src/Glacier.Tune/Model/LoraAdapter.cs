@@ -97,7 +97,7 @@ public sealed unsafe class LoraAdapter : IDisposable
         if (target is GpuTarget.Direct3D12 or GpuTarget.Vulkan or GpuTarget.DualGpu)
         {
             throw new NotSupportedException(
-                $"GPU backend '{target}' is not supported by {nameof(LoraAdapter)}. Supported targets are Auto, Cpu, Nvidia, NvidiaTensorCore, and Amd.");
+                $"GPU backend '{target}' is not supported by {nameof(LoraAdapter)}. Supported targets are Auto, Cpu, Nvidia, NvidiaTensorCore, Amd, and Metal.");
         }
 
         _inFeatures = inFeatures;

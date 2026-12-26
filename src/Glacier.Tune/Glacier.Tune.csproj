@@ -14,7 +14,7 @@
 
     <!-- NuGet Package Properties -->
     <PackageId>Glacier.Tune</PackageId>
-    <Version>1.12.0</Version>
+    <Version>1.13.0</Version>
     <Authors>Ian Cowley</Authors>
     <Company>Glacier High-Performance Ecosystem</Company>
     <Description>Pure C# .NET 10 LLM fine-tuning, PEFT (LoRA / QLoRA), continual learning Sleep consolidation, pre-allocated MoE expansion, and model alignment engine. Direct GGUF zero-copy memory-mapping, zero-allocation Autograd backpropagation, and instant adapter fusion.</Description>
@@ -24,7 +24,8 @@
     <RepositoryType>git</RepositoryType>
     <PackageTags>llm;fine-tuning;lora;qlora;peft;gguf;qwen;deep-learning;csharp;net10;glacier;continual-learning;sleep;gkd;moe</PackageTags>
     <PackageReadmeFile>README.md</PackageReadmeFile>
-    <PackageReleaseNotes>v1.12.0: Added native pure-C# Gemma 4 Dense (E4B/12B/31B) LoRA SFT + DPO + GgufMerger + CUDA/HIP GpuLoraEngine support (GeluGluKernel, Gemma4DenseBlock, heterogeneous SWA/Global heads, intra-layer K=V and cross-layer Shared-KV backward, Direct PLE, sandwich post-norms, layer output scale, GPU-tiled softcapped LM-head CE, and native Gemma 4 turn formatting in ChatMlDataset).
+    <PackageReleaseNotes>v1.13.0: Wired native Apple Silicon Metal 4 zero-copy UMA GPU training into GpuLoraEngine (GpuLoraBackend.Metal, GpuTarget.Metal, GpuTarget.Auto on macOS) with all 31 MSL 3.1/4 training kernels (F32/Q4_0/Q8_0/Q4_K/Q6_K forward &amp; backward GEMM, batched command-buffer encoding, RMSNorm, SwiGLU, NeoX RoPE, &lt;=16.5 KiB TG-mem FlashAttention-2, resident LoRA, and tiled CE) accelerating Llama/Qwen dense, LFM3, and Gemma 4 Dense SFT + DPO natively on Apple Silicon.
+v1.12.0: Added native pure-C# Gemma 4 Dense (E4B/12B/31B) LoRA SFT + DPO + GgufMerger + CUDA/HIP GpuLoraEngine support (GeluGluKernel, Gemma4DenseBlock, heterogeneous SWA/Global heads, intra-layer K=V and cross-layer Shared-KV backward, Direct PLE, sandwich post-norms, layer output scale, GPU-tiled softcapped LM-head CE, and native Gemma 4 turn formatting in ChatMlDataset).
 v1.11.0: Added native pure-C# LFM3/LFM2 LoRA SFT + DPO + GgufMerger + CUDA/HIP GpuLoraEngine support (Lfm3ShortConvBlock, SWA attention, per-head attn_gate, sandwich post-norms, dotted projection adapter loading/merging); aligned Glacier.Inference 1.16.3.
 v1.10.0: Added bare-metal Apple Silicon Metal 4 LoRA and backward MSL kernels (gemm_f32_batch, gemm_q4_k_bwd, gemm_q8_0_bwd, rmsnorm_bwd, lora_proj_lr, ce_tile_stats); aligned Glacier.Gpu 2.1.0, Glacier.Tensor 2.1.0, and Glacier.Inference 1.16.0 dependencies.
 v1.9.1: Aligned Glacier.Gpu and Glacier.Tensor package dependencies to 2.0.0.</PackageReleaseNotes>

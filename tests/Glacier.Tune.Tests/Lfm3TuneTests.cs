@@ -41,7 +41,7 @@ public unsafe class Lfm3TuneTests
         Array = 9
     }
 
-    private sealed record Lfm3Spec
+    internal sealed record Lfm3Spec
     {
         public int HiddenDim { get; init; } = 32;
         public int FfnDim { get; init; } = 64;
@@ -65,7 +65,7 @@ public unsafe class Lfm3TuneTests
     /// Layer 2: ShortConv (head_count_kv=0, swa=false)
     /// Layer 3: SWA GQA + QK-Norm + attn_gate + SWA rope_freq_base (head_count_kv=2, swa=true)
     /// </summary>
-    private static void WriteSyntheticLfm3Gguf(string path, Lfm3Spec spec)
+    internal static void WriteSyntheticLfm3Gguf(string path, Lfm3Spec spec)
     {
         var rng = new Random(spec.Seed);
         string[] vocab = SyntheticGgufBuilder.BuildGpt2ByteVocab("<|startoftext|>", "<think>", "</think>");
