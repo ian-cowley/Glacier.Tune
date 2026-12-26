@@ -261,6 +261,50 @@ public sealed unsafe class RlvrAndOnPolicyGkdTests
         }
     }
 
+    [Fact]
+    public async Task RlvrBuiltinVerifier_IgnoresApostrophesAndBracesInsideCommentsAndVerbatimStrings()
+    {
+        var verifier = new RlvrBuiltinVerifier(new RlvrVerifierOptions { EnableSubprocessChecks = false });
+
+        string hlslWithComments = """
+            ```hlsl
+            // Don't exceed the buffer's bounds; { stray brace in line comment
+            /* Block comment with it's apostrophe and } stray brace */
+            [numthreads(64, 1, 1)]
+            void CSMain(uint3 id : SV_DispatchThreadID)
+            {
+                // Thread's output
+                float x = 1.0f;
+            }
+            ```
+            """;
+        var hlslRes = await verifier.VerifyAsync(new RlvrPrompt("hlsl", "hlsl_dxc"), hlslWithComments);
+        Assert.True(hlslRes.Passed, hlslRes.ErrorMessage);
+
+        string csharpWithVerbatim = """
+            ```csharp
+            // Don't forget C# verbatim strings like @"path\with\trailing\"
+            public static class Helper
+            {
+                /* It's fine to mention { or } here */
+                public static string GetPath() => @"C:\temp\dir\";
+            }
+            ```
+            """;
+        var csRes = await verifier.VerifyAsync(new RlvrPrompt("cs", "csharp_roslyn"), csharpWithVerbatim);
+        Assert.True(csRes.Passed, csRes.ErrorMessage);
+
+        string unclosedBlockComment = """
+            ```hlsl
+            /* unclosed comment
+            [numthreads(64, 1, 1)]
+            void CSMain(uint3 id : SV_DispatchThreadID) { }
+            ```
+            """;
+        var badRes = await verifier.VerifyAsync(new RlvrPrompt("hlsl", "hlsl_dxc"), unclosedBlockComment);
+        Assert.False(badRes.Passed);
+    }
+
     // =========================================================================
     // 4. End-to-End RLVR (Dr. GRPO + DAPO + GSPO) & Verifier-Gated On-Policy GKD
     // =========================================================================
