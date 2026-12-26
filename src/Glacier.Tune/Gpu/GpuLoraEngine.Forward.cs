@@ -37,9 +37,9 @@ public sealed unsafe partial class GpuLoraEngine
                 ReallocScratch(ref _dScratchY, ref _scratchYCap, checked(bytesOut * 2));
             }
 
-            _driver.CopyToDevice(_dScratchX, (IntPtr)x.DataPointer, bytesIn);
+            CopyHtoD(_dScratchX, (IntPtr)x.DataPointer, bytesIn);
             LaunchGemmBatch(type, _dScratchY, _dScratchX, dW, inFeatures, outFeatures, seqLen, dBias);
-            _driver.CopyToHost((IntPtr)output.DataPointer, _dScratchY, bytesOut);
+            CopyDtoH((IntPtr)output.DataPointer, _dScratchY, bytesOut);
         }
     }
 
@@ -66,9 +66,9 @@ public sealed unsafe partial class GpuLoraEngine
                 ReallocScratch(ref _dScratchY, ref _scratchYCap, checked(bytesOut * 2));
             }
 
-            _driver.CopyToDevice(_dScratchX, (IntPtr)pValidHidden, bytesIn);
+            CopyHtoD(_dScratchX, (IntPtr)pValidHidden, bytesIn);
             LaunchGemmBatch(lmHeadType, _dScratchY, _dScratchX, dLmHeadWeight, hiddenDim, vocabSize, validCount);
-            _driver.CopyToHost((IntPtr)pValidLogits, _dScratchY, bytesOut);
+            CopyDtoH((IntPtr)pValidLogits, _dScratchY, bytesOut);
         }
     }
 
@@ -84,6 +84,12 @@ public sealed unsafe partial class GpuLoraEngine
         IntPtr dResidual = default,
         IntPtr hStream = default)
     {
+        if (_metal != null)
+        {
+            MetalDispatchGemmBatch(type, dY, dX, dW, kCols, mRows, batchSize, dBias, dResidual);
+            return;
+        }
+
         IntPtr fn = type switch
         {
             GgufType.Q4_K => _fnGemmQ4KBatch,
@@ -110,7 +116,7 @@ public sealed unsafe partial class GpuLoraEngine
         pArgs[6] = &dBias;
         pArgs[7] = &dResidual;
 
-        _driver.MakeCurrent();
+        _driver!.MakeCurrent();
         _driver.Check(_driver.LaunchKernel(
             fn,
             gridX, gridY, 1,
@@ -122,6 +128,12 @@ public sealed unsafe partial class GpuLoraEngine
 
     public void LaunchSwiglu(IntPtr dDst, IntPtr dGate, IntPtr dUp, int size)
     {
+        if (_metal != null)
+        {
+            MetalDispatchSwiglu(dDst, dGate, dUp, size);
+            return;
+        }
+
         uint blockSize = 256;
         uint gridX = (uint)((size + 255) / 256);
 
@@ -131,7 +143,7 @@ public sealed unsafe partial class GpuLoraEngine
         pArgs[2] = &dDst;
         pArgs[3] = &size;
 
-        _driver.MakeCurrent();
+        _driver!.MakeCurrent();
         _driver.Check(_driver.LaunchKernel(
             _fnSwiglu,
             gridX, 1, 1,
@@ -150,6 +162,26 @@ public sealed unsafe partial class GpuLoraEngine
         int mRows,
         int batchSize)
     {
+        if (_metal != null)
+        {
+            nuint ffnBytes = checked((nuint)((long)batchSize * mRows * sizeof(float)));
+            EnsureFfnCapacity(0, ffnBytes);
+            bool batched = TryBeginMetalBatch();
+            try
+            {
+                MetalDispatchGemmBatch(GgufType.Q4_K, _dFfnGate, dX, dWGate, kCols, mRows, batchSize, IntPtr.Zero, IntPtr.Zero);
+                MetalDispatchGemmBatch(GgufType.Q4_K, _dFfnUp, dX, dWUp, kCols, mRows, batchSize, IntPtr.Zero, IntPtr.Zero);
+                MetalDispatchSwiglu(dDst, _dFfnGate, _dFfnUp, checked(batchSize * mRows));
+            }
+            catch
+            {
+                EndMetalBatch(batched, faulted: true);
+                throw;
+            }
+            EndMetalBatch(batched);
+            return;
+        }
+
         uint blockSize = 128;
         uint numWarps = 4;
         uint gridX = (uint)((mRows + (int)numWarps - 1) / (int)numWarps);
@@ -164,7 +196,7 @@ public sealed unsafe partial class GpuLoraEngine
         pArgs[5] = &mRows;
         pArgs[6] = &batchSize;
 
-        _driver.MakeCurrent();
+        _driver!.MakeCurrent();
         _driver.Check(_driver.LaunchKernel(
             _fnGemmSwigluBatch,
             gridX, gridY, 1,
@@ -176,6 +208,12 @@ public sealed unsafe partial class GpuLoraEngine
 
     public void LaunchVecAdd(IntPtr dA, IntPtr dB, int size)
     {
+        if (_metal != null)
+        {
+            MetalDispatchVecAdd(dA, dB, size);
+            return;
+        }
+
         uint blockSize = 256;
         uint gridX = (uint)((size + 255) / 256);
 
@@ -184,7 +222,7 @@ public sealed unsafe partial class GpuLoraEngine
         pArgs[1] = &dB;
         pArgs[2] = &size;
 
-        _driver.MakeCurrent();
+        _driver!.MakeCurrent();
         _driver.Check(_driver.LaunchKernel(
             _fnVecAdd,
             gridX, 1, 1,
@@ -220,15 +258,25 @@ public sealed unsafe partial class GpuLoraEngine
         {
             EnsureQkvCapacity(normBytes, qBytes, kvBytes);
 
-            _driver.CopyToDevice(_dFfnNormX, (IntPtr)norm1X.DataPointer, normBytes);
+            CopyHtoD(_dFfnNormX, (IntPtr)norm1X.DataPointer, normBytes);
 
-            LaunchGemmBatch(lw.QType, _dQBuf, _dFfnNormX, _dQLayers[layerIndex], hiddenDim, qDim, seqLen, _dQBiasLayers[layerIndex]);
-            LaunchGemmBatch(lw.KType, _dKBuf, _dFfnNormX, _dKLayers[layerIndex], hiddenDim, kvDim, seqLen, _dKBiasLayers[layerIndex]);
-            LaunchGemmBatch(lw.VType, _dVBuf, _dFfnNormX, _dVLayers[layerIndex], hiddenDim, kvDim, seqLen, _dVBiasLayers[layerIndex]);
+            bool batched = TryBeginMetalBatch();
+            try
+            {
+                LaunchGemmBatch(lw.QType, _dQBuf, _dFfnNormX, _dQLayers[layerIndex], hiddenDim, qDim, seqLen, _dQBiasLayers[layerIndex]);
+                LaunchGemmBatch(lw.KType, _dKBuf, _dFfnNormX, _dKLayers[layerIndex], hiddenDim, kvDim, seqLen, _dKBiasLayers[layerIndex]);
+                LaunchGemmBatch(lw.VType, _dVBuf, _dFfnNormX, _dVLayers[layerIndex], hiddenDim, kvDim, seqLen, _dVBiasLayers[layerIndex]);
+            }
+            catch
+            {
+                EndMetalBatch(batched, faulted: true);
+                throw;
+            }
+            EndMetalBatch(batched);
 
-            _driver.CopyToHost((IntPtr)q.DataPointer, _dQBuf, qBytes);
-            _driver.CopyToHost((IntPtr)k.DataPointer, _dKBuf, kvBytes);
-            _driver.CopyToHost((IntPtr)v.DataPointer, _dVBuf, kvBytes);
+            CopyDtoH((IntPtr)q.DataPointer, _dQBuf, qBytes);
+            CopyDtoH((IntPtr)k.DataPointer, _dKBuf, kvBytes);
+            CopyDtoH((IntPtr)v.DataPointer, _dVBuf, kvBytes);
         }
 
         AddLoraDeltaHost(norm1X, qLora, q);
@@ -269,31 +317,39 @@ public sealed unsafe partial class GpuLoraEngine
                 lock (_scratchLock)
                 {
                     EnsureFfnCapacity(normBytes, ffnBytes);
-                    _driver.CopyToDevice(_dFfnNormX, (IntPtr)norm2X.DataPointer, normBytes);
+                    CopyHtoD(_dFfnNormX, (IntPtr)norm2X.DataPointer, normBytes);
 
-                    if (outGate == null && outUp == null && lw.FfnGateType == GgufType.Q4_K && lw.FfnUpType == GgufType.Q4_K)
+                    bool batched = TryBeginMetalBatch();
+                    try
                     {
-                        LaunchGemmSwigluBatch(_dFfnHidden, _dFfnNormX, _dGateLayers[layerIndex], _dUpLayers[layerIndex], hiddenDim, ffnDim, seqLen);
+                        if (!IsMetal && outGate == null && outUp == null && lw.FfnGateType == GgufType.Q4_K && lw.FfnUpType == GgufType.Q4_K)
+                        {
+                            LaunchGemmSwigluBatch(_dFfnHidden, _dFfnNormX, _dGateLayers[layerIndex], _dUpLayers[layerIndex], hiddenDim, ffnDim, seqLen);
+                        }
+                        else
+                        {
+                            LaunchGemmBatch(lw.FfnGateType, _dFfnGate, _dFfnNormX, _dGateLayers[layerIndex], hiddenDim, ffnDim, seqLen);
+                            LaunchGemmBatch(lw.FfnUpType, _dFfnUp, _dFfnNormX, _dUpLayers[layerIndex], hiddenDim, ffnDim, seqLen);
+                            LaunchSwiglu(_dFfnHidden, _dFfnGate, _dFfnUp, totalFfnElements);
+                        }
+
+                        LaunchGemmBatch(lw.FfnDownType, _dFfnDownOut, _dFfnHidden, _dDownLayers[layerIndex], ffnDim, hiddenDim, seqLen);
                     }
-                    else
+                    catch
                     {
-                        LaunchGemmBatch(lw.FfnGateType, _dFfnGate, _dFfnNormX, _dGateLayers[layerIndex], hiddenDim, ffnDim, seqLen);
-                        LaunchGemmBatch(lw.FfnUpType, _dFfnUp, _dFfnNormX, _dUpLayers[layerIndex], hiddenDim, ffnDim, seqLen);
-
-                        if (outGate != null) _driver.CopyToHost((IntPtr)outGate.DataPointer, _dFfnGate, ffnBytes);
-                        if (outUp != null) _driver.CopyToHost((IntPtr)outUp.DataPointer, _dFfnUp, ffnBytes);
-
-                        LaunchSwiglu(_dFfnHidden, _dFfnGate, _dFfnUp, totalFfnElements);
+                        EndMetalBatch(batched, faulted: true);
+                        throw;
                     }
+                    EndMetalBatch(batched);
 
+                    if (outGate != null) CopyDtoH((IntPtr)outGate.DataPointer, _dFfnGate, ffnBytes);
+                    if (outUp != null) CopyDtoH((IntPtr)outUp.DataPointer, _dFfnUp, ffnBytes);
                     Tensor<float>? hiddenTarget = outHidden ?? tempHidden;
                     if (hiddenTarget != null)
                     {
-                        _driver.CopyToHost((IntPtr)hiddenTarget.DataPointer, _dFfnHidden, ffnBytes);
+                        CopyDtoH((IntPtr)hiddenTarget.DataPointer, _dFfnHidden, ffnBytes);
                     }
-
-                    LaunchGemmBatch(lw.FfnDownType, _dFfnDownOut, _dFfnHidden, _dDownLayers[layerIndex], ffnDim, hiddenDim, seqLen);
-                    _driver.CopyToHost((IntPtr)outDown.DataPointer, _dFfnDownOut, normBytes);
+                    CopyDtoH((IntPtr)outDown.DataPointer, _dFfnDownOut, normBytes);
                 }
 
                 if (!downZero)
@@ -318,11 +374,21 @@ public sealed unsafe partial class GpuLoraEngine
             lock (_scratchLock)
             {
                 EnsureFfnCapacity(normBytes, ffnBytes);
-                _driver.CopyToDevice(_dFfnNormX, (IntPtr)norm2X.DataPointer, normBytes);
-                LaunchGemmBatch(lw.FfnGateType, _dFfnGate, _dFfnNormX, _dGateLayers[layerIndex], hiddenDim, ffnDim, seqLen);
-                LaunchGemmBatch(lw.FfnUpType, _dFfnUp, _dFfnNormX, _dUpLayers[layerIndex], hiddenDim, ffnDim, seqLen);
-                _driver.CopyToHost((IntPtr)gateBuf.DataPointer, _dFfnGate, ffnBytes);
-                _driver.CopyToHost((IntPtr)upBuf.DataPointer, _dFfnUp, ffnBytes);
+                CopyHtoD(_dFfnNormX, (IntPtr)norm2X.DataPointer, normBytes);
+                bool batched = TryBeginMetalBatch();
+                try
+                {
+                    LaunchGemmBatch(lw.FfnGateType, _dFfnGate, _dFfnNormX, _dGateLayers[layerIndex], hiddenDim, ffnDim, seqLen);
+                    LaunchGemmBatch(lw.FfnUpType, _dFfnUp, _dFfnNormX, _dUpLayers[layerIndex], hiddenDim, ffnDim, seqLen);
+                }
+                catch
+                {
+                    EndMetalBatch(batched, faulted: true);
+                    throw;
+                }
+                EndMetalBatch(batched);
+                CopyDtoH((IntPtr)gateBuf.DataPointer, _dFfnGate, ffnBytes);
+                CopyDtoH((IntPtr)upBuf.DataPointer, _dFfnUp, ffnBytes);
             }
 
             if (!gateZero) AddLoraDeltaHost(norm2X, gateLora, gateBuf);
@@ -337,9 +403,9 @@ public sealed unsafe partial class GpuLoraEngine
             lock (_scratchLock)
             {
                 EnsureFfnCapacity(normBytes, ffnBytes);
-                _driver.CopyToDevice(_dFfnHidden, (IntPtr)hiddenBuf.DataPointer, ffnBytes);
+                CopyHtoD(_dFfnHidden, (IntPtr)hiddenBuf.DataPointer, ffnBytes);
                 LaunchGemmBatch(lw.FfnDownType, _dFfnDownOut, _dFfnHidden, _dDownLayers[layerIndex], ffnDim, hiddenDim, seqLen);
-                _driver.CopyToHost((IntPtr)outDown.DataPointer, _dFfnDownOut, normBytes);
+                CopyDtoH((IntPtr)outDown.DataPointer, _dFfnDownOut, normBytes);
             }
 
             if (!downZero)
@@ -395,6 +461,12 @@ public sealed unsafe partial class GpuLoraEngine
 
     public void LaunchRmsNormBatch(IntPtr dX, IntPtr dWeight, IntPtr dDst, int batchSize, int size, float eps)
     {
+        if (_metal != null)
+        {
+            MetalDispatchRmsNormBatch(dX, dWeight, dDst, batchSize, size, eps);
+            return;
+        }
+
         uint blockSize = 256;
         uint gridX = (uint)batchSize;
 
@@ -405,7 +477,7 @@ public sealed unsafe partial class GpuLoraEngine
         pArgs[3] = &size;
         pArgs[4] = &eps;
 
-        _driver.MakeCurrent();
+        _driver!.MakeCurrent();
         _driver.Check(_driver.LaunchKernel(
             _fnRmsNormBatch,
             gridX, 1, 1,
@@ -418,6 +490,12 @@ public sealed unsafe partial class GpuLoraEngine
     public void LaunchResAddOut(IntPtr dDst, IntPtr dA, IntPtr dB, int totalElements)
     {
         if (totalElements <= 0) return;
+        if (_metal != null)
+        {
+            MetalDispatchResAddOut(dDst, dA, dB, totalElements);
+            return;
+        }
+
         uint blockSize = 256;
         uint gridX = (uint)((totalElements + 255) / 256);
 
@@ -427,7 +505,7 @@ public sealed unsafe partial class GpuLoraEngine
         pArgs[2] = &dB;
         pArgs[3] = &totalElements;
 
-        _driver.MakeCurrent();
+        _driver!.MakeCurrent();
         _driver.Check(_driver.LaunchKernel(
             _fnResAddOut,
             gridX, 1, 1,
@@ -440,6 +518,12 @@ public sealed unsafe partial class GpuLoraEngine
     public void LaunchScaleBuf(IntPtr dBuf, float scale, int totalElements)
     {
         if (totalElements <= 0) return;
+        if (_metal != null)
+        {
+            MetalDispatchScaleBuf(dBuf, scale, totalElements);
+            return;
+        }
+
         uint blockSize = 256;
         uint gridX = (uint)((totalElements + 255) / 256);
 
@@ -448,7 +532,7 @@ public sealed unsafe partial class GpuLoraEngine
         pArgs[1] = &scale;
         pArgs[2] = &totalElements;
 
-        _driver.MakeCurrent();
+        _driver!.MakeCurrent();
         _driver.Check(_driver.LaunchKernel(
             _fnScaleBuf,
             gridX, 1, 1,
@@ -480,7 +564,13 @@ public sealed unsafe partial class GpuLoraEngine
             IntPtr dB = state.DB;
             IntPtr dLr = _dLoraTemp;
 
-            _driver.MakeCurrent();
+            if (_metal != null)
+            {
+                MetalDispatchLoraForward(dX, dA, dB, dLr, dY, seqLen, inFeatures, outFeatures, rank, scaling);
+                return;
+            }
+
+            _driver!.MakeCurrent();
 
             void** pProjArgs = stackalloc void*[6];
             pProjArgs[0] = &dX;
@@ -520,6 +610,12 @@ public sealed unsafe partial class GpuLoraEngine
 
     public void LaunchRopeBatch(IntPtr dQ, IntPtr dK, int nHeadsQ, int nHeadsKv, int headDim, int seqLen, float freqBase, float freqScale = 1.0f)
     {
+        if (_metal != null)
+        {
+            MetalDispatchRopeBatch(dQ, dK, nHeadsQ, nHeadsKv, headDim, seqLen, freqBase, freqScale);
+            return;
+        }
+
         int halfDim = headDim / 2;
         int totalHalf = (nHeadsQ + nHeadsKv) * halfDim;
         int totalAll = totalHalf * seqLen;
@@ -540,7 +636,7 @@ public sealed unsafe partial class GpuLoraEngine
         pArgs[7] = &freqBase;
         pArgs[8] = &freqScale;
 
-        _driver.MakeCurrent();
+        _driver!.MakeCurrent();
         _driver.Check(_driver.LaunchKernel(
             _fnRopeBatch,
             gridSize, 1, 1,
@@ -557,7 +653,13 @@ public sealed unsafe partial class GpuLoraEngine
         if (headDim <= 0 || headDim > 1024)
             throw new ArgumentOutOfRangeException(nameof(headDim), $"GPU training attention requires 1 <= headDim <= 1024, got {headDim}.");
 
-        int warp = Math.Max(32, _driver.WarpSize);
+        if (_metal != null)
+        {
+            MetalDispatchAttnTrainFwd(dQ, dK, dV, dAttnOut, dLseOut, seqLen, nHeadsQ, nHeadsKv, headDim, scale);
+            return;
+        }
+
+        int warp = Math.Max(32, _driver!.WarpSize);
         uint blockSize = (uint)(((headDim + warp - 1) / warp) * warp);
         uint gridX = (uint)nHeadsQ;
         uint gridY = (uint)seqLen;
@@ -609,26 +711,35 @@ public sealed unsafe partial class GpuLoraEngine
         {
             EnsureAttnCapacity(seqLen, nHeadsQ, nHeadsKv, headDim);
 
-            _driver.CopyToDevice(_dQBuf, (IntPtr)q.DataPointer, qBytes);
-            _driver.CopyToDevice(_dKBuf, (IntPtr)k.DataPointer, kvBytes);
-            _driver.CopyToDevice(_dVBuf, (IntPtr)v.DataPointer, kvBytes);
+            CopyHtoD(_dQBuf, (IntPtr)q.DataPointer, qBytes);
+            CopyHtoD(_dKBuf, (IntPtr)k.DataPointer, kvBytes);
+            CopyHtoD(_dVBuf, (IntPtr)v.DataPointer, kvBytes);
 
-            LaunchRopeBatch(_dQBuf, _dKBuf, nHeadsQ, nHeadsKv, headDim, seqLen, ropeFreqBase, 1.0f);
+            IntPtr dLse = attnLse != null ? _dAttnLse : IntPtr.Zero;
+            bool batched = TryBeginMetalBatch();
+            try
+            {
+                LaunchRopeBatch(_dQBuf, _dKBuf, nHeadsQ, nHeadsKv, headDim, seqLen, ropeFreqBase, 1.0f);
+                LaunchAttnTrainFwd(_dQBuf, _dKBuf, _dVBuf, _dAttnOut, dLse, seqLen, nHeadsQ, nHeadsKv, headDim, scale);
+            }
+            catch
+            {
+                EndMetalBatch(batched, faulted: true);
+                throw;
+            }
+            EndMetalBatch(batched);
 
             if (attnLse != null)
             {
-                _driver.CopyToHost((IntPtr)q.DataPointer, _dQBuf, qBytes);
-                _driver.CopyToHost((IntPtr)k.DataPointer, _dKBuf, kvBytes);
+                CopyDtoH((IntPtr)q.DataPointer, _dQBuf, qBytes);
+                CopyDtoH((IntPtr)k.DataPointer, _dKBuf, kvBytes);
             }
 
-            IntPtr dLse = attnLse != null ? _dAttnLse : IntPtr.Zero;
-            LaunchAttnTrainFwd(_dQBuf, _dKBuf, _dVBuf, _dAttnOut, dLse, seqLen, nHeadsQ, nHeadsKv, headDim, scale);
-
-            _driver.CopyToHost((IntPtr)attnOut.DataPointer, _dAttnOut, qBytes);
+            CopyDtoH((IntPtr)attnOut.DataPointer, _dAttnOut, qBytes);
             if (attnLse != null)
             {
                 nuint lseBytes = (nuint)((long)nHeadsQ * seqLen * sizeof(float));
-                _driver.CopyToHost((IntPtr)attnLse.DataPointer, _dAttnLse, lseBytes);
+                CopyDtoH((IntPtr)attnLse.DataPointer, _dAttnLse, lseBytes);
             }
         }
     }

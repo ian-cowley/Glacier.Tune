@@ -6,9 +6,18 @@
 namespace Glacier.Tune.Tests;
 
 using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
 using System.Runtime.InteropServices;
 using Glacier.Inference.Gguf;
+using Glacier.Tensor.Compute;
+using Glacier.Tune.Config;
+using Glacier.Tune.Data;
 using Glacier.Tune.Gpu;
+using Glacier.Tune.Model;
+using Glacier.Tune.Trainer;
 using Xunit;
 using Xunit.Abstractions;
 
@@ -25,16 +34,583 @@ public sealed unsafe class MetalTuneBackendTests
     public void NonAppleIsolation_AndEnumSurface_AreValid()
     {
         Assert.Equal(3, (int)GpuLoraBackend.Metal);
+        Assert.Equal(GpuTarget.Metal, GgufLoraModel.ResolveTarget("metal"));
+        Assert.Equal(GpuTarget.Metal, GgufLoraModel.ResolveTarget("apple"));
         Assert.Equal(19, MetalLoraKernels.KernelNames.Length);
+        Assert.Equal(12, GpuLoraEngine.ExtraMetalKernelNames.Length);
         Assert.Contains("gemm_f32_batch", MetalLoraKernels.MslSource);
         Assert.Contains("ce_write_grad", MetalLoraKernels.MslSource);
+        Assert.Contains("gemm_q6_k_batch", GpuLoraEngine.ExtraMetalMslSource);
+        Assert.Contains("tune_attn_causal_gqa_bwd_dk_dv", GpuLoraEngine.ExtraMetalMslSource);
         Assert.DoesNotContain("double ", MetalLoraKernels.MslSource);
+        Assert.DoesNotContain("double ", GpuLoraEngine.ExtraMetalMslSource);
 
         if (!OperatingSystem.IsMacOS())
         {
             Assert.False(MetalLoraKernels.IsAvailable);
+            Assert.False(GpuLoraEngine.IsMetalSupported);
             Assert.Throws<PlatformNotSupportedException>(() => new MetalLoraKernels());
+
+            using var fixture = SyntheticGgufFixture.CreateTinyQwenModel(
+                layerCount: 1, hiddenDim: 32, ffnDim: 64, nHeadsQ: 2, nHeadsKv: 1, vocabSize: 32, rank: 4, alpha: 8f, weightType: GgufType.F32);
+            Assert.Throws<PlatformNotSupportedException>(() => fixture.CreateLoraModel(device: "metal"));
         }
+    }
+
+    [Theory]
+    [Trait("Hardware", "Metal")]
+    [InlineData(GgufType.F32, 64, 128, 64, false)]
+    [InlineData(GgufType.Q8_0, 64, 128, 64, true)]
+    [InlineData(GgufType.Q4_0, 64, 128, 4608, false)]  // Multi-tile vocab (> 4096) resident CE on Metal 4!
+    [InlineData(GgufType.Q4_K, 256, 512, 64, true)]    // Super-block Q4_K + trained Gate/Up/Down + checkpointing!
+    public void MetalHardware_DenseLlamaQwen_FullForwardLossAndBackward_MatchesCpuParity(
+        GgufType quantType,
+        int hiddenDim,
+        int ffnDim,
+        int vocabSize,
+        bool checkpointActivations)
+    {
+        if (!GpuLoraEngine.IsMetalSupported)
+        {
+            _output.WriteLine("Skipping live Metal dense model parity test on non-macOS host.");
+            return;
+        }
+
+        int nHeadsQ = hiddenDim >= 256 ? 4 : 2;
+        int nHeadsKv = hiddenDim >= 256 ? 2 : 1;
+
+        using var fixture = SyntheticGgufFixture.CreateTinyQwenModel(
+            layerCount: 2,
+            hiddenDim: hiddenDim,
+            ffnDim: ffnDim,
+            nHeadsQ: nHeadsQ,
+            nHeadsKv: nHeadsKv,
+            vocabSize: vocabSize,
+            rank: 8,
+            alpha: 16f,
+            weightType: quantType,
+            zeroMeanWeights: true);
+
+        int[] inputTokens = [1, 5, 9, 13, 17, 21];
+        int[] targetTokens = [-100, 9, 13, 17, 21, vocabSize - 3];
+
+        float lossCpu;
+        float evalCpu;
+        float[] cpuLogitsArr;
+        List<float[]> cpuGrads = [];
+        using (var cpuModel = fixture.CreateLoraModel(new LoraConfig { Rank = 8, Alpha = 16f, Seed = 101 }, device: "cpu"))
+        {
+            Assert.False(cpuModel.IsGpuAccelerated);
+            PopulateDeterministicAdapters(cpuModel, seed: 4242, scale: 0.05f);
+            using var logits = cpuModel.ForwardLogits(inputTokens);
+            cpuLogitsArr = logits.AsSpan().ToArray();
+            evalCpu = cpuModel.EvaluateLoss(inputTokens, targetTokens);
+            lossCpu = cpuModel.ForwardLossAndBackward(inputTokens, targetTokens, checkpointActivations);
+            foreach (var p in cpuModel.TrainableParameters)
+            {
+                cpuGrads.Add(p.Grad!.AsSpan().ToArray());
+            }
+        }
+
+        float lossMetal;
+        float evalMetal;
+        float[] metalLogitsArr;
+        List<float[]> metalGrads = [];
+        using (var metalModel = fixture.CreateLoraModel(new LoraConfig { Rank = 8, Alpha = 16f, Seed = 101 }, device: "metal"))
+        {
+            Assert.True(metalModel.IsGpuAccelerated);
+            Assert.Equal(GpuTarget.Metal, metalModel.Target);
+            Assert.True(GpuLoraEngine.Current!.IsMetal);
+            PopulateDeterministicAdapters(metalModel, seed: 4242, scale: 0.05f);
+            using var logits = metalModel.ForwardLogits(inputTokens);
+            metalLogitsArr = logits.AsSpan().ToArray();
+            evalMetal = metalModel.EvaluateLoss(inputTokens, targetTokens);
+            lossMetal = metalModel.ForwardLossAndBackward(inputTokens, targetTokens, checkpointActivations);
+            foreach (var p in metalModel.TrainableParameters)
+            {
+                metalGrads.Add(p.Grad!.AsSpan().ToArray());
+            }
+        }
+
+        double logitCos = ComputeCosineSimilarity(cpuLogitsArr, metalLogitsArr, out float logitMaxDiff);
+        double minGradCos = ComputeMinGradCosine(cpuGrads, metalGrads, out float gradMaxDiff);
+        _output.WriteLine($"[METAL PARITY Dense {quantType,-4} ckpt={checkpointActivations}] logitCos={logitCos:F7} (maxDiff={logitMaxDiff:E3}) | evalDiff={MathF.Abs(evalCpu - evalMetal):E3} | lossDiff={MathF.Abs(lossCpu - lossMetal):E3} | minGradCos={minGradCos:F7} (maxDiff={gradMaxDiff:E3})");
+
+        Assert.True(logitCos >= 0.9999, $"Dense {quantType} logit cosine {logitCos:F7} < 0.9999");
+        Assert.True(MathF.Abs(evalCpu - evalMetal) < 2e-4f, $"Dense {quantType} eval loss mismatch: CPU={evalCpu}, Metal={evalMetal}");
+        Assert.True(MathF.Abs(lossCpu - lossMetal) < 2e-4f, $"Dense {quantType} loss mismatch: CPU={lossCpu}, Metal={lossMetal}");
+        Assert.True(minGradCos >= 0.9998, $"Dense {quantType} grad cosine {minGradCos:F7} < 0.9998");
+    }
+
+    [Fact]
+    [Trait("Hardware", "Metal")]
+    public void MetalHardware_Lfm3Hybrid_ForwardBackwardSftAndDpo_MatchesCpuParity()
+    {
+        if (!GpuLoraEngine.IsMetalSupported)
+        {
+            _output.WriteLine("Skipping live Metal LFM3 parity test on non-macOS host.");
+            return;
+        }
+
+        string tempDir = Path.Combine(Path.GetTempPath(), "GlacierMetalLfm3_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            string ggufPath = Path.Combine(tempDir, "lfm3_q4_0.gguf");
+            Lfm3TuneTests.WriteSyntheticLfm3Gguf(ggufPath, new Lfm3TuneTests.Lfm3Spec
+            {
+                HiddenDim = 64,
+                FfnDim = 128,
+                HeadCount = 4,
+                HeadCountKv = 2,
+                HeadDim = 16,
+                LCache = 5,
+                SlidingWindow = 4,
+                UseQ4_0 = true,
+                UseSandwichNorms = true,
+                Seed = 2026
+            });
+
+            int[] inputTokens = [1, 5, 9, 13, 17, 21, 25, 29];
+            int[] targetTokens = [-100, -100, 13, 17, 21, 25, 29, 3];
+
+            float lossCpu;
+            float[] cpuLogits;
+            List<float[]> cpuGrads = [];
+            using (var cpuModel = GgufLoraModel.Load(ggufPath, new LoraConfig { Rank = 4, Alpha = 8f, Seed = 77 }, device: "cpu"))
+            {
+                PopulateDeterministicAdapters(cpuModel, seed: 8080, scale: 0.04f);
+                using var logits = cpuModel.ForwardLogits(inputTokens);
+                cpuLogits = logits.AsSpan().ToArray();
+                lossCpu = cpuModel.ForwardLossAndBackward(inputTokens, targetTokens, checkpointActivations: false);
+                foreach (var p in cpuModel.TrainableParameters) cpuGrads.Add(p.Grad!.AsSpan().ToArray());
+            }
+
+            float lossMetal;
+            float[] metalLogits;
+            List<float[]> metalGrads = [];
+            using (var metalModel = GgufLoraModel.Load(ggufPath, new LoraConfig { Rank = 4, Alpha = 8f, Seed = 77 }, device: "metal"))
+            {
+                Assert.True(metalModel.IsGpuAccelerated);
+                Assert.Equal(GpuTarget.Metal, metalModel.Target);
+                Assert.True(metalModel.ShortConvBlocks.Count > 0);
+
+                PopulateDeterministicAdapters(metalModel, seed: 8080, scale: 0.04f);
+                using var logits = metalModel.ForwardLogits(inputTokens);
+                metalLogits = logits.AsSpan().ToArray();
+                lossMetal = metalModel.ForwardLossAndBackward(inputTokens, targetTokens, checkpointActivations: false);
+                foreach (var p in metalModel.TrainableParameters) metalGrads.Add(p.Grad!.AsSpan().ToArray());
+
+                // Multi-step SFT convergence check on Metal
+                var opt = new StatefulAdamW(metalModel.TrainableParameters, lr: 5e-3f);
+                float firstLoss = lossMetal;
+                float lastLoss = firstLoss;
+                for (int step = 0; step < 5; step++)
+                {
+                    opt.Step();
+                    opt.ZeroGrad();
+                    lastLoss = metalModel.ForwardLossAndBackward(inputTokens, targetTokens, checkpointActivations: false);
+                }
+                Assert.True(lastLoss < firstLoss, $"LFM3 Metal SFT loss did not drop: {firstLoss:F4} -> {lastLoss:F4}");
+
+                // DPO step check on Metal
+                int[] rejectedTargets = [-100, -100, 14, 18, 22, 26, 30, 4];
+                var dpoPairs = new List<TokenizedPreferencePair>
+                {
+                    new(inputTokens, targetTokens, inputTokens, rejectedTargets)
+                };
+                using var dpo = new DpoTrainer(metalModel, new DpoTrainingArguments
+                {
+                    Epochs = 1,
+                    MaxSteps = 2,
+                    LearningRate = 1e-3f,
+                    OutputDir = Path.Combine(tempDir, "dpo_out")
+                });
+                var dpoSteps = dpo.Train(dpoPairs);
+                Assert.True(dpoSteps.Count >= 1 && double.IsFinite(dpoSteps[^1].Loss));
+            }
+
+            double logitCos = ComputeCosineSimilarity(cpuLogits, metalLogits, out float logitMaxDiff);
+            double minGradCos = ComputeMinGradCosine(cpuGrads, metalGrads, out float gradMaxDiff);
+            _output.WriteLine($"[METAL PARITY LFM3 Q4_0] logitCos={logitCos:F7} (maxDiff={logitMaxDiff:E3}) | lossDiff={MathF.Abs(lossCpu - lossMetal):E3} | minGradCos={minGradCos:F7} (maxDiff={gradMaxDiff:E3})");
+
+            Assert.True(logitCos >= 0.9999, $"LFM3 logit cosine {logitCos:F7} < 0.9999");
+            Assert.True(MathF.Abs(lossCpu - lossMetal) < 2e-4f, $"LFM3 loss diff: CPU={lossCpu}, Metal={lossMetal}");
+            Assert.True(minGradCos >= 0.9995, $"LFM3 grad cosine {minGradCos:F7} < 0.9995");
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    [Trait("Hardware", "Metal")]
+    public void MetalHardware_Gemma4Dense_ForwardBackwardSftAndDpo_MatchesCpuParity()
+    {
+        if (!GpuLoraEngine.IsMetalSupported)
+        {
+            _output.WriteLine("Skipping live Metal Gemma 4 Dense parity test on non-macOS host.");
+            return;
+        }
+
+        string tempDir = Path.Combine(Path.GetTempPath(), "GlacierMetalGemma4_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            string ggufPath = Path.Combine(tempDir, "gemma4_dense_q4_0.gguf");
+            Gemma4DenseTuneTests.WriteSyntheticGemma4DenseGguf(ggufPath, new Gemma4DenseTuneTests.Gemma4DenseSpec
+            {
+                HiddenDim = 64,
+                FfnDim = 128,
+                HeadCount = 4,
+                HeadCountKvSwa = 2,
+                HeadCountKvGlobal = 1,
+                HeadDimSwa = 16,
+                HeadDimGlobal = 32,
+                SlidingWindow = 4,
+                PleDim = 32,
+                FinalLogitSoftcapping = 30.0f,
+                UseQ4_0 = true,
+                Seed = 4040
+            });
+
+            int[] inputTokens = [1, 5, 9, 13, 17, 21, 25, 29];
+            int[] targetTokens = [-100, -100, 13, 17, 21, 25, 29, 3];
+
+            float lossCpu;
+            float[] cpuLogits;
+            List<float[]> cpuGrads = [];
+            using (var cpuModel = GgufLoraModel.Load(ggufPath, new LoraConfig { Rank = 4, Alpha = 8f, Seed = 88 }, device: "cpu"))
+            {
+                PopulateDeterministicAdapters(cpuModel, seed: 9090, scale: 0.04f);
+                using var logits = cpuModel.ForwardLogits(inputTokens);
+                cpuLogits = logits.AsSpan().ToArray();
+                lossCpu = cpuModel.ForwardLossAndBackward(inputTokens, targetTokens, checkpointActivations: false);
+                foreach (var p in cpuModel.TrainableParameters) cpuGrads.Add(p.Grad!.AsSpan().ToArray());
+            }
+
+            float lossMetal;
+            float[] metalLogits;
+            List<float[]> metalGrads = [];
+            using (var metalModel = GgufLoraModel.Load(ggufPath, new LoraConfig { Rank = 4, Alpha = 8f, Seed = 88 }, device: "metal"))
+            {
+                Assert.True(metalModel.IsGpuAccelerated);
+                Assert.Equal(GpuTarget.Metal, metalModel.Target);
+                Assert.Equal(4, metalModel.Gemma4Blocks.Count);
+
+                PopulateDeterministicAdapters(metalModel, seed: 9090, scale: 0.04f);
+                using var logits = metalModel.ForwardLogits(inputTokens);
+                metalLogits = logits.AsSpan().ToArray();
+                lossMetal = metalModel.ForwardLossAndBackward(inputTokens, targetTokens, checkpointActivations: false);
+                foreach (var p in metalModel.TrainableParameters) metalGrads.Add(p.Grad!.AsSpan().ToArray());
+
+                // Multi-step SFT convergence check on Metal
+                var opt = new StatefulAdamW(metalModel.TrainableParameters, lr: 5e-3f);
+                float firstLoss = lossMetal;
+                float lastLoss = firstLoss;
+                for (int step = 0; step < 5; step++)
+                {
+                    opt.Step();
+                    opt.ZeroGrad();
+                    lastLoss = metalModel.ForwardLossAndBackward(inputTokens, targetTokens, checkpointActivations: false);
+                }
+                Assert.True(lastLoss < firstLoss, $"Gemma 4 Dense Metal SFT loss did not drop: {firstLoss:F4} -> {lastLoss:F4}");
+
+                // DPO step check on Metal
+                int[] rejectedTargets = [-100, -100, 14, 18, 22, 26, 30, 4];
+                var dpoPairs = new List<TokenizedPreferencePair>
+                {
+                    new(inputTokens, targetTokens, inputTokens, rejectedTargets)
+                };
+                using var dpo = new DpoTrainer(metalModel, new DpoTrainingArguments
+                {
+                    Epochs = 1,
+                    MaxSteps = 2,
+                    LearningRate = 1e-3f,
+                    OutputDir = Path.Combine(tempDir, "dpo_out")
+                });
+                var dpoSteps = dpo.Train(dpoPairs);
+                Assert.True(dpoSteps.Count >= 1 && double.IsFinite(dpoSteps[^1].Loss));
+            }
+
+            double logitCos = ComputeCosineSimilarity(cpuLogits, metalLogits, out float logitMaxDiff);
+            double minGradCos = ComputeMinGradCosine(cpuGrads, metalGrads, out float gradMaxDiff);
+            _output.WriteLine($"[METAL PARITY Gemma4 Q4_0] logitCos={logitCos:F7} (maxDiff={logitMaxDiff:E3}) | lossDiff={MathF.Abs(lossCpu - lossMetal):E3} | minGradCos={minGradCos:F7} (maxDiff={gradMaxDiff:E3})");
+
+            Assert.True(logitCos >= 0.9999, $"Gemma 4 logit cosine {logitCos:F7} < 0.9999");
+            Assert.True(MathF.Abs(lossCpu - lossMetal) < 2e-4f, $"Gemma 4 loss diff: CPU={lossCpu}, Metal={lossMetal}");
+            Assert.True(minGradCos >= 0.9995, $"Gemma 4 grad cosine {minGradCos:F7} < 0.9995");
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    [Trait("Hardware", "MetalRealModels")]
+    public void MetalHardware_RealLfm3_1_7B_ForwardBackwardParity_AndMultiStepSft()
+    {
+        if (!GpuLoraEngine.IsMetalSupported)
+        {
+            _output.WriteLine("Skipping real LFM3-1.7B Metal test on non-macOS host.");
+            return;
+        }
+
+        string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        string modelPath = Path.Combine(home, "models", "lfm3", "LFM3-1.7B-QAD-Q4_0.gguf");
+        if (!File.Exists(modelPath))
+        {
+            _output.WriteLine($"Skipping real LFM3-1.7B Metal test: model not found at {modelPath}");
+            return;
+        }
+
+        var loraCfg = new LoraConfig
+        {
+            Rank = 8,
+            Alpha = 16f,
+            TargetModules = ["q_proj", "k_proj", "v_proj", "o_proj", "shortconv.in_proj", "shortconv.out_proj", "gate_proj", "up_proj", "down_proj"],
+            Seed = 42
+        };
+
+        int[] inputTokens;
+        int[] targetTokens;
+        float[] cpuLogits;
+        float cpuLoss;
+        List<float[]> cpuGrads = [];
+
+        using (var cpuModel = GgufLoraModel.Load(modelPath, loraCfg, device: "cpu"))
+        {
+            int[] encoded = cpuModel.Tokenizer.Encode("<|im_start|>user\nWrite a C# function to compute Fibonacci numbers.\n<|im_end|>\n<|im_start|>assistant\npublic static int Fib(int n) => n <= 1 ? n : Fib(n - 1) + Fib(n - 2);\n<|im_end|>");
+            int seqLen = Math.Min(32, encoded.Length - 1);
+            inputTokens = encoded.Take(seqLen).ToArray();
+            targetTokens = new int[seqLen];
+            for (int t = 0; t < seqLen; t++)
+            {
+                targetTokens[t] = t < seqLen / 2 ? ChatMlDataset.IgnoreIndex : encoded[t + 1];
+            }
+
+            PopulateDeterministicAdapters(cpuModel, seed: 31415, scale: 0.005f);
+            using var logits = cpuModel.ForwardLastTokenLogits(inputTokens);
+            cpuLogits = logits.AsSpan().ToArray();
+            cpuLoss = cpuModel.ForwardLossAndBackward(inputTokens, targetTokens, checkpointActivations: true);
+            foreach (var p in cpuModel.TrainableParameters)
+            {
+                cpuGrads.Add(p.Grad!.AsSpan().ToArray());
+            }
+        }
+
+        using var metalModel = GgufLoraModel.Load(modelPath, loraCfg, device: "metal");
+        Assert.True(metalModel.IsGpuAccelerated);
+        Assert.Equal(GpuTarget.Metal, metalModel.Target);
+        Assert.True(GpuLoraEngine.Current!.IsMetal);
+
+        PopulateDeterministicAdapters(metalModel, seed: 31415, scale: 0.005f);
+        using var metalLogitsTensor = metalModel.ForwardLastTokenLogits(inputTokens);
+        float[] metalLogits = metalLogitsTensor.AsSpan().ToArray();
+
+        double logitCos = ComputeCosineSimilarity(cpuLogits, metalLogits, out float logitMaxDiff);
+        int cpuTop1 = ArgMax(cpuLogits);
+        int metalTop1 = ArgMax(metalLogits);
+
+        float metalLoss = metalModel.ForwardLossAndBackward(inputTokens, targetTokens, checkpointActivations: true);
+        List<float[]> metalGrads = [];
+        foreach (var p in metalModel.TrainableParameters)
+        {
+            metalGrads.Add(p.Grad!.AsSpan().ToArray());
+        }
+
+        double minGradCos = ComputeMinGradCosine(cpuGrads, metalGrads, out float gradMaxDiff);
+        _output.WriteLine($"[METAL REAL LFM3-1.7B] Device={GpuLoraEngine.Current.DeviceName} | top1={metalTop1} (cpu={cpuTop1}) | logitCos={logitCos:F7} (maxDiff={logitMaxDiff:E3}) | loss={metalLoss:F6} vs cpu={cpuLoss:F6} | minGradCos={minGradCos:F7} (maxDiff={gradMaxDiff:E3})");
+
+        Assert.Equal(cpuTop1, metalTop1);
+        Assert.True(logitCos >= 0.9999, $"Real LFM3-1.7B logit cosine {logitCos:F7} < 0.9999");
+        Assert.True(MathF.Abs(cpuLoss - metalLoss) < 1e-3f, $"Real LFM3-1.7B loss mismatch: CPU={cpuLoss}, Metal={metalLoss}");
+        Assert.True(minGradCos >= 0.9995, $"Real LFM3-1.7B grad cosine {minGradCos:F7} < 0.9995");
+
+        // Real multi-step SFT loss drop + tok/s benchmark on M6 Metal 4
+        var opt = new StatefulAdamW(metalModel.TrainableParameters, lr: 5e-4f);
+        float initialLoss = metalLoss;
+        float finalLoss = initialLoss;
+        const int benchSteps = 5;
+        var sw = Stopwatch.StartNew();
+        for (int step = 0; step < benchSteps; step++)
+        {
+            opt.Step();
+            opt.ZeroGrad();
+            finalLoss = metalModel.ForwardLossAndBackward(inputTokens, targetTokens, checkpointActivations: true);
+        }
+        sw.Stop();
+        double tokPerSec = (benchSteps * inputTokens.Length) / sw.Elapsed.TotalSeconds;
+        _output.WriteLine($"[METAL REAL LFM3-1.7B SFT] {benchSteps} steps (seqLen={inputTokens.Length}): loss {initialLoss:F4} -> {finalLoss:F4} | {sw.Elapsed.TotalSeconds:F2}s | {tokPerSec:F2} tok/s");
+        Assert.True(finalLoss < initialLoss, $"Real LFM3-1.7B SFT loss did not drop: {initialLoss:F4} -> {finalLoss:F4}");
+    }
+
+    [Fact]
+    [Trait("Hardware", "MetalRealModels")]
+    public void MetalHardware_RealGemma4_E4B_ForwardBackwardParity_AndMultiStepSft()
+    {
+        if (!GpuLoraEngine.IsMetalSupported)
+        {
+            _output.WriteLine("Skipping real Gemma 4 E4B Metal test on non-macOS host.");
+            return;
+        }
+
+        string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        string modelPath = Path.Combine(home, "models", "gemma4_qat", "gemma-4-E4B_q4_0-it.gguf");
+        if (!File.Exists(modelPath))
+        {
+            _output.WriteLine($"Skipping real Gemma 4 E4B Metal test: model not found at {modelPath}");
+            return;
+        }
+
+        var loraCfg = new LoraConfig
+        {
+            Rank = 4,
+            Alpha = 8f,
+            TargetModules = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
+            Seed = 42
+        };
+
+        int[] inputTokens;
+        int[] targetTokens;
+        float[] cpuLogits;
+        float cpuLoss;
+        List<float[]> cpuGrads = [];
+
+        using (var cpuModel = GgufLoraModel.Load(modelPath, loraCfg, device: "cpu"))
+        {
+            int[] encoded = cpuModel.Tokenizer.Encode("<|turn>user\nWhat is the capital of France?<turn|>\n<|turn>model\nThe capital of France is Paris.<turn|>");
+            int seqLen = Math.Min(24, encoded.Length - 1);
+            inputTokens = encoded.Take(seqLen).ToArray();
+            targetTokens = new int[seqLen];
+            for (int t = 0; t < seqLen; t++)
+            {
+                targetTokens[t] = t < seqLen / 2 ? ChatMlDataset.IgnoreIndex : encoded[t + 1];
+            }
+
+            PopulateDeterministicAdapters(cpuModel, seed: 27182, scale: 0.005f);
+            using var logits = cpuModel.ForwardLastTokenLogits(inputTokens);
+            cpuLogits = logits.AsSpan().ToArray();
+            cpuLoss = cpuModel.ForwardLossAndBackward(inputTokens, targetTokens, checkpointActivations: true);
+            foreach (var p in cpuModel.TrainableParameters)
+            {
+                cpuGrads.Add(p.Grad!.AsSpan().ToArray());
+            }
+        }
+
+        using var metalModel = GgufLoraModel.Load(modelPath, loraCfg, device: "metal");
+        Assert.True(metalModel.IsGpuAccelerated);
+        Assert.Equal(GpuTarget.Metal, metalModel.Target);
+        Assert.True(GpuLoraEngine.Current!.IsMetal);
+
+        PopulateDeterministicAdapters(metalModel, seed: 27182, scale: 0.005f);
+        using var metalLogitsTensor = metalModel.ForwardLastTokenLogits(inputTokens);
+        float[] metalLogits = metalLogitsTensor.AsSpan().ToArray();
+
+        double logitCos = ComputeCosineSimilarity(cpuLogits, metalLogits, out float logitMaxDiff);
+        int cpuTop1 = ArgMax(cpuLogits);
+        int metalTop1 = ArgMax(metalLogits);
+
+        float metalLoss = metalModel.ForwardLossAndBackward(inputTokens, targetTokens, checkpointActivations: true);
+        List<float[]> metalGrads = [];
+        foreach (var p in metalModel.TrainableParameters)
+        {
+            metalGrads.Add(p.Grad!.AsSpan().ToArray());
+        }
+
+        double minGradCos = ComputeMinGradCosine(cpuGrads, metalGrads, out float gradMaxDiff);
+        _output.WriteLine($"[METAL REAL Gemma4-E4B] Device={GpuLoraEngine.Current.DeviceName} | top1={metalTop1} (cpu={cpuTop1}) | logitCos={logitCos:F7} (maxDiff={logitMaxDiff:E3}) | loss={metalLoss:F6} vs cpu={cpuLoss:F6} | minGradCos={minGradCos:F7} (maxDiff={gradMaxDiff:E3})");
+
+        Assert.Equal(cpuTop1, metalTop1);
+        Assert.True(logitCos >= 0.9999, $"Real Gemma 4 E4B logit cosine {logitCos:F7} < 0.9999");
+        Assert.True(MathF.Abs(cpuLoss - metalLoss) < 1e-3f, $"Real Gemma 4 E4B loss mismatch: CPU={cpuLoss}, Metal={metalLoss}");
+        Assert.True(minGradCos >= 0.9995, $"Real Gemma 4 E4B grad cosine {minGradCos:F7} < 0.9995");
+
+        // Real multi-step SFT loss drop + tok/s benchmark on M6 Metal 4
+        var opt = new StatefulAdamW(metalModel.TrainableParameters, lr: 5e-4f);
+        float initialLoss = metalLoss;
+        float finalLoss = initialLoss;
+        const int benchSteps = 5;
+        var sw = Stopwatch.StartNew();
+        for (int step = 0; step < benchSteps; step++)
+        {
+            opt.Step();
+            opt.ZeroGrad();
+            finalLoss = metalModel.ForwardLossAndBackward(inputTokens, targetTokens, checkpointActivations: true);
+        }
+        sw.Stop();
+        double tokPerSec = (benchSteps * inputTokens.Length) / sw.Elapsed.TotalSeconds;
+        _output.WriteLine($"[METAL REAL Gemma4-E4B SFT] {benchSteps} steps (seqLen={inputTokens.Length}): loss {initialLoss:F4} -> {finalLoss:F4} | {sw.Elapsed.TotalSeconds:F2}s | {tokPerSec:F2} tok/s");
+        Assert.True(finalLoss < initialLoss, $"Real Gemma 4 E4B SFT loss did not drop: {initialLoss:F4} -> {finalLoss:F4}");
+    }
+
+    private static void PopulateDeterministicAdapters(GgufLoraModel model, int seed, float scale)
+    {
+        var rng = new Random(seed);
+        foreach (var p in model.TrainableParameters)
+        {
+            var span = p.AsSpan();
+            for (int i = 0; i < span.Length; i++)
+            {
+                span[i] = (float)((rng.NextDouble() * 2.0 - 1.0) * scale);
+            }
+        }
+    }
+
+    private static int ArgMax(ReadOnlySpan<float> arr)
+    {
+        int best = 0;
+        for (int i = 1; i < arr.Length; i++)
+            if (arr[i] > arr[best]) best = i;
+        return best;
+    }
+
+    private static double ComputeCosineSimilarity(float[] expected, float[] actual, out float maxAbsDiff)
+    {
+        Assert.Equal(expected.Length, actual.Length);
+        double dot = 0.0, normE = 0.0, normA = 0.0;
+        maxAbsDiff = 0f;
+        for (int i = 0; i < expected.Length; i++)
+        {
+            Assert.True(float.IsFinite(actual[i]), $"Non-finite output at index {i}: {actual[i]}");
+            float diff = MathF.Abs(expected[i] - actual[i]);
+            if (diff > maxAbsDiff) maxAbsDiff = diff;
+            dot += (double)expected[i] * actual[i];
+            normE += (double)expected[i] * expected[i];
+            normA += (double)actual[i] * actual[i];
+        }
+        double denom = Math.Sqrt(normE) * Math.Sqrt(normA);
+        return denom > 0.0 ? dot / denom : (maxAbsDiff < 1e-6f ? 1.0 : 0.0);
+    }
+
+    private static double ComputeMinGradCosine(List<float[]> expectedList, List<float[]> actualList, out float maxAbsDiff)
+    {
+        Assert.Equal(expectedList.Count, actualList.Count);
+        double minCos = 1.0;
+        maxAbsDiff = 0f;
+        for (int p = 0; p < expectedList.Count; p++)
+        {
+            float[] e = expectedList[p];
+            float[] a = actualList[p];
+            double dot = 0.0, normE = 0.0, normA = 0.0;
+            for (int i = 0; i < e.Length; i++)
+            {
+                Assert.True(float.IsFinite(a[i]), $"Non-finite grad at param {p}[{i}]: {a[i]}");
+                float diff = MathF.Abs(e[i] - a[i]);
+                if (diff > maxAbsDiff) maxAbsDiff = diff;
+                dot += (double)e[i] * a[i];
+                normE += (double)e[i] * e[i];
+                normA += (double)a[i] * a[i];
+            }
+            if (normE > 1e-10 && normA > 1e-10)
+            {
+                double cos = dot / (Math.Sqrt(normE) * Math.Sqrt(normA));
+                if (cos < minCos) minCos = cos;
+            }
+        }
+        return minCos;
     }
 
     [Fact]

@@ -60,6 +60,9 @@ public sealed unsafe class M36HardeningTests
         using var amd = new LoraAdapter(32, 16, rank: 4, alpha: 8f, target: GpuTarget.Amd);
         Assert.Equal(GpuTarget.Amd, amd.Target);
 
+        using var metal = new LoraAdapter(32, 16, rank: 4, alpha: 8f, target: GpuTarget.Metal);
+        Assert.Equal(GpuTarget.Metal, metal.Target);
+
         Assert.Throws<NotSupportedException>(() => new LoraAdapter(32, 16, target: GpuTarget.Direct3D12));
         Assert.Throws<NotSupportedException>(() => new LoraAdapter(32, 16, target: GpuTarget.Vulkan));
         Assert.Throws<NotSupportedException>(() => new LoraAdapter(32, 16, target: GpuTarget.DualGpu));
@@ -79,6 +82,8 @@ public sealed unsafe class M36HardeningTests
         Assert.Equal(GpuTarget.Direct3D12, GgufLoraModel.ResolveTarget("d3d12"));
         Assert.Equal(GpuTarget.Vulkan, GgufLoraModel.ResolveTarget("vulkan"));
         Assert.Equal(GpuTarget.Amd, GgufLoraModel.ResolveTarget("rocm"));
+        Assert.Equal(GpuTarget.Metal, GgufLoraModel.ResolveTarget("metal"));
+        Assert.Equal(GpuTarget.Metal, GgufLoraModel.ResolveTarget("apple"));
         Assert.Equal(GpuTarget.DualGpu, GgufLoraModel.ResolveTarget("dualgpu"));
 
         Assert.Throws<ArgumentException>(() => GgufLoraModel.ResolveTarget("tpu_magic"));
@@ -723,6 +728,14 @@ public sealed unsafe class M36HardeningTests
             Assert.True(GpuLoraEngine.Current!.IsHip);
         }
 
+        if (GpuLoraEngine.IsMetalSupported)
+        {
+            using var metalModel = fixture.CreateLoraModel(device: "metal");
+            Assert.True(metalModel.IsGpuAccelerated);
+            Assert.Equal(GpuTarget.Metal, metalModel.Target);
+            Assert.True(GpuLoraEngine.Current!.IsMetal);
+        }
+
         using var autoModel = fixture.CreateLoraModel(device: "auto");
         if (NativeGpuDriver.IsCudaSupported)
         {
@@ -731,6 +744,10 @@ public sealed unsafe class M36HardeningTests
         else if (NativeGpuDriver.IsHipSupported)
         {
             Assert.Equal(GpuTarget.Amd, autoModel.Target);
+        }
+        else if (GpuLoraEngine.IsMetalSupported)
+        {
+            Assert.Equal(GpuTarget.Metal, autoModel.Target);
         }
         else
         {

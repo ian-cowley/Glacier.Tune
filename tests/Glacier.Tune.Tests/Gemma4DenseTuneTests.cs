@@ -39,7 +39,7 @@ public unsafe class Gemma4DenseTuneTests
         Array = 9
     }
 
-    private sealed record Gemma4DenseSpec
+    internal sealed record Gemma4DenseSpec
     {
         public int HiddenDim { get; init; } = 32;
         public int FfnDim { get; init; } = 64;
@@ -66,7 +66,7 @@ public unsafe class Gemma4DenseTuneTests
     /// - Layer 2: SWA Shared-KV (no K/V -> shares from Layer 0, PLE, sandwich norms)
     /// - Layer 3: Global Shared-KV (no K/V -> shares from Layer 1, PLE, sandwich norms)
     /// </summary>
-    private static void WriteSyntheticGemma4DenseGguf(string path, Gemma4DenseSpec spec)
+    internal static void WriteSyntheticGemma4DenseGguf(string path, Gemma4DenseSpec spec)
     {
         var rng = new Random(spec.Seed);
         string[] vocab = SyntheticGgufBuilder.BuildGpt2ByteVocab("<bos>", "<eos>", "<|turn>", "<turn|>");

@@ -67,7 +67,7 @@ public sealed unsafe class GgufLoraModel : IDisposable
         if (target is GpuTarget.Direct3D12 or GpuTarget.Vulkan or GpuTarget.DualGpu)
         {
             throw new NotSupportedException(
-                $"GPU backend '{target}' is not supported by Glacier.Tune. GpuLoraEngine supports NVIDIA CUDA, AMD ROCm/HIP, or CPU execution only.");
+                $"GPU backend '{target}' is not supported by Glacier.Tune. GpuLoraEngine supports NVIDIA CUDA, AMD ROCm/HIP, Apple Metal, or CPU execution only.");
         }
 
         if (target is GpuTarget.Nvidia or GpuTarget.NvidiaTensorCore)
@@ -104,6 +104,23 @@ public sealed unsafe class GgufLoraModel : IDisposable
             _target = GpuTarget.Amd;
             _gpuEngine = new Glacier.Tune.Gpu.GpuLoraEngine(weights, Glacier.Tune.Gpu.GpuLoraBackend.Hip);
         }
+        else if (target == GpuTarget.Metal)
+        {
+            if (!SupportsGpuEngine(weights, out string unsupportedReason))
+            {
+                throw new NotSupportedException(
+                    $"Explicit GPU target '{target}' does not support this model architecture ({unsupportedReason}). Use device=\"auto\" or \"cpu\" for CPU execution.");
+            }
+
+            if (!Glacier.Tune.Gpu.GpuLoraEngine.IsMetalSupported)
+            {
+                throw new PlatformNotSupportedException(
+                    $"Explicit GPU target '{target}' was requested, but Apple Silicon Metal is not available on this host.");
+            }
+
+            _target = GpuTarget.Metal;
+            _gpuEngine = new Glacier.Tune.Gpu.GpuLoraEngine(weights, Glacier.Tune.Gpu.GpuLoraBackend.Metal);
+        }
         else if (target == GpuTarget.Auto)
         {
             if (SupportsGpuEngine(weights, out string autoUnsupportedReason))
@@ -117,7 +134,7 @@ public sealed unsafe class GgufLoraModel : IDisposable
                     }
                     catch (Exception ex)
                     {
-                        GlacierDiagnostics.LogWarning($"[GPU WARNING] Failed to initialize NVIDIA CUDA VRAM engine ({ex.Message}). Checking AMD ROCm/HIP or CPU fallback.", ex);
+                        GlacierDiagnostics.LogWarning($"[GPU WARNING] Failed to initialize NVIDIA CUDA VRAM engine ({ex.Message}). Checking AMD ROCm/HIP, Apple Metal, or CPU fallback.", ex);
                         _gpuEngine = null;
                         _target = GpuTarget.Cpu;
                     }
@@ -132,7 +149,22 @@ public sealed unsafe class GgufLoraModel : IDisposable
                     }
                     catch (Exception ex)
                     {
-                        GlacierDiagnostics.LogWarning($"[GPU WARNING] Failed to initialize AMD ROCm/HIP VRAM engine ({ex.Message}). Falling back to CPU memory-mapped base execution.", ex);
+                        GlacierDiagnostics.LogWarning($"[GPU WARNING] Failed to initialize AMD ROCm/HIP VRAM engine ({ex.Message}). Checking Apple Metal or CPU fallback.", ex);
+                        _gpuEngine = null;
+                        _target = GpuTarget.Cpu;
+                    }
+                }
+
+                if (_gpuEngine == null && Glacier.Tune.Gpu.GpuLoraEngine.IsMetalSupported)
+                {
+                    try
+                    {
+                        _gpuEngine = new Glacier.Tune.Gpu.GpuLoraEngine(weights, Glacier.Tune.Gpu.GpuLoraBackend.Metal);
+                        _target = GpuTarget.Metal;
+                    }
+                    catch (Exception ex)
+                    {
+                        GlacierDiagnostics.LogWarning($"[GPU WARNING] Failed to initialize Apple Silicon Metal UMA engine ({ex.Message}). Falling back to CPU memory-mapped base execution.", ex);
                         _gpuEngine = null;
                         _target = GpuTarget.Cpu;
                     }
@@ -240,7 +272,7 @@ public sealed unsafe class GgufLoraModel : IDisposable
         if (target is GpuTarget.Direct3D12 or GpuTarget.Vulkan or GpuTarget.DualGpu)
         {
             throw new NotSupportedException(
-                $"GPU backend '{target}' is not supported by Glacier.Tune. GpuLoraEngine supports NVIDIA CUDA, AMD ROCm/HIP, or CPU execution only.");
+                $"GPU backend '{target}' is not supported by Glacier.Tune. GpuLoraEngine supports NVIDIA CUDA, AMD ROCm/HIP, Apple Metal, or CPU execution only.");
         }
 
         var gguf = new GgufFile(ggufPath);
@@ -272,9 +304,10 @@ public sealed unsafe class GgufLoraModel : IDisposable
             "d3d12" or "directml" => GpuTarget.Direct3D12,
             "vulkan" => GpuTarget.Vulkan,
             "amd" or "rocm" or "hip" => GpuTarget.Amd,
+            "metal" or "apple" => GpuTarget.Metal,
             "dualgpu" => GpuTarget.DualGpu,
             _ => throw new ArgumentException(
-                $"Unknown compute device '{device}'. Supported values: auto, cpu, cuda, gpu, nvidia, tensorcore, amd, rocm, hip.",
+                $"Unknown compute device '{device}'. Supported values: auto, cpu, cuda, gpu, nvidia, tensorcore, amd, rocm, hip, metal.",
                 nameof(device))
         };
     }
