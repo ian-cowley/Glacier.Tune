@@ -477,6 +477,369 @@ public static unsafe class FusedCrossEntropyLoss
         }
     }
 
+    /// <summary>
+    /// Computes exact per-token log-probabilities <c>log P(target[t] | h[t])</c> for every position <c>t in [0, seqLen)</c>
+    /// using online Barron-Log1p tiled streaming softmax. Ignored positions (<c>target &lt; 0</c> or out-of-range) receive <c>0.0f</c>.
+    /// </summary>
+    public static float[] ComputePerTokenLogProbs(
+        float* finalHidden,
+        int[] targetTokens,
+        GgufType lmHeadType,
+        byte* lmHeadWeight,
+        int seqLen,
+        int hiddenDim,
+        int vocabSize,
+        out int validTokenCount,
+        Glacier.Tune.Gpu.GpuLoraEngine? gpuEngine = null,
+        float logitSoftcap = 0.0f)
+    {
+        ArgumentNullException.ThrowIfNull(targetTokens);
+        if (seqLen <= 0 || hiddenDim <= 0 || vocabSize <= 0)
+        {
+            validTokenCount = 0;
+            return [];
+        }
+
+        float[] perTokenLogProbs = new float[seqLen];
+        int[] validSeqIndices = new int[seqLen];
+        int validCount = 0;
+        for (int t = 0; t < seqLen; t++)
+        {
+            if (t < targetTokens.Length && targetTokens[t] >= 0 && targetTokens[t] < vocabSize)
+            {
+                validSeqIndices[validCount++] = t;
+            }
+        }
+
+        validTokenCount = validCount;
+        if (validCount == 0) return perTokenLogProbs;
+
+        var gpu = gpuEngine;
+        bool useGpuTiles = gpu != null &&
+                           gpu.LmHeadWeight != IntPtr.Zero &&
+                           gpu.SupportsForwardGemm(lmHeadType);
+
+        int actualTileSize = Math.Min(VocabTileSize, vocabSize);
+        int numTiles = (vocabSize + actualTileSize - 1) / actualTileSize;
+        int rowBytes = (int)GgufTypes.GetRowBytes(lmHeadType, hiddenDim);
+        float invCap = logitSoftcap > 0.0f ? 1.0f / logitSoftcap : 0.0f;
+
+        nuint validHiddenBytes = checked((nuint)validCount * (nuint)hiddenDim * sizeof(float));
+        float* pValidHidden = (float*)NativeMemory.AlignedAlloc(validHiddenBytes, 64);
+        int* validTargetIds = (int*)NativeMemory.Alloc(checked((nuint)validCount), sizeof(int));
+        float* pTileLogits = (float*)NativeMemory.AlignedAlloc(checked((nuint)validCount * (nuint)actualTileSize * sizeof(float)), 64);
+        float* runningMax = (float*)NativeMemory.Alloc(checked((nuint)validCount), sizeof(float));
+        int* runningArgMax = (int*)NativeMemory.Alloc(checked((nuint)validCount), sizeof(int));
+        double* runningSumOther = (double*)NativeMemory.Alloc(checked((nuint)validCount), sizeof(double));
+        float* targetLogits = (float*)NativeMemory.Alloc(checked((nuint)validCount), sizeof(float));
+
+        try
+        {
+            nuint rowCopyBytes = checked((nuint)hiddenDim * sizeof(float));
+            for (int i = 0; i < validCount; i++)
+            {
+                int t = validSeqIndices[i];
+                validTargetIds[i] = targetTokens[t];
+                Buffer.MemoryCopy(finalHidden + (long)t * hiddenDim, pValidHidden + (long)i * hiddenDim, rowCopyBytes, rowCopyBytes);
+                runningMax[i] = float.NegativeInfinity;
+                runningArgMax[i] = -1;
+                runningSumOther[i] = 0.0;
+                targetLogits[i] = 0.0f;
+            }
+
+            for (int tile = 0; tile < numTiles; tile++)
+            {
+                int vStart = tile * actualTileSize;
+                int vCount = Math.Min(actualTileSize, vocabSize - vStart);
+                byte* tileWeight = lmHeadWeight + (long)vStart * rowBytes;
+
+                if (useGpuTiles)
+                {
+                    gpu!.ForwardLmHeadTile(lmHeadType, vStart, vCount, pValidHidden, pTileLogits, hiddenDim, validCount);
+                }
+                else
+                {
+                    QuantKernels.MatMulBatch(lmHeadType, tileWeight, pValidHidden, pTileLogits, hiddenDim, vCount, validCount);
+                }
+
+                if (logitSoftcap > 0.0f)
+                {
+                    int totalElems = validCount * vCount;
+                    for (int idx = 0; idx < totalElems; idx++)
+                    {
+                        pTileLogits[idx] = logitSoftcap * MathF.Tanh(pTileLogits[idx] * invCap);
+                    }
+                }
+
+                for (int i = 0; i < validCount; i++)
+                {
+                    float* logits = pTileLogits + (long)i * vCount;
+                    int targetId = validTargetIds[i];
+                    if (targetId >= vStart && targetId < vStart + vCount)
+                    {
+                        targetLogits[i] = logits[targetId - vStart];
+                    }
+                    UpdateOnlineTileStats(logits, vStart, vCount, ref runningMax[i], ref runningArgMax[i], ref runningSumOther[i]);
+                }
+            }
+
+            for (int i = 0; i < validCount; i++)
+            {
+                double nll = Log1p(runningSumOther[i]) + ((double)runningMax[i] - (double)targetLogits[i]);
+                perTokenLogProbs[validSeqIndices[i]] = (float)(-nll);
+            }
+
+            return perTokenLogProbs;
+        }
+        finally
+        {
+            NativeMemory.AlignedFree(pValidHidden);
+            NativeMemory.Free(validTargetIds);
+            NativeMemory.AlignedFree(pTileLogits);
+            NativeMemory.Free(runningMax);
+            NativeMemory.Free(runningArgMax);
+            NativeMemory.Free(runningSumOther);
+            NativeMemory.Free(targetLogits);
+        }
+    }
+
+    /// <summary>
+    /// Computes exact per-token weighted negative log-likelihood <c>sum_t tokenWeights[t] * (-log P(target[t] | h[t]))</c>
+    /// and backpropagates exact hidden gradients <c>dFinalHidden</c> via tiled streaming softmax without materializing <c>[T x Vocab]</c>.
+    /// Supports positive, negative, and zero weights (zero-weight/clipped RLVR tokens are skipped).
+    /// </summary>
+    public static float ComputeWeightedNllAndGradients(
+        float* finalHidden,
+        int[] targetTokens,
+        ReadOnlySpan<float> tokenWeights,
+        GgufType lmHeadType,
+        byte* lmHeadWeight,
+        float* dFinalHidden,
+        int seqLen,
+        int hiddenDim,
+        int vocabSize,
+        Glacier.Tune.Gpu.GpuLoraEngine? gpuEngine = null,
+        float logitSoftcap = 0.0f)
+    {
+        ArgumentNullException.ThrowIfNull(targetTokens);
+        if (seqLen <= 0 || hiddenDim <= 0 || vocabSize <= 0) return 0.0f;
+        if (tokenWeights.Length < seqLen)
+        {
+            throw new ArgumentException($"tokenWeights length ({tokenWeights.Length}) must be >= seqLen ({seqLen}).", nameof(tokenWeights));
+        }
+
+        long totalHiddenElems = checked((long)seqLen * hiddenDim);
+        NativeMemory.Clear(dFinalHidden, checked((nuint)totalHiddenElems * sizeof(float)));
+
+        int[] validSeqIndices = new int[seqLen];
+        float[] validWeightsArr = new float[seqLen];
+        int validCount = 0;
+        for (int t = 0; t < seqLen; t++)
+        {
+            if (t < targetTokens.Length && targetTokens[t] >= 0 && targetTokens[t] < vocabSize)
+            {
+                float w = tokenWeights[t];
+                if (!float.IsFinite(w))
+                {
+                    throw new ArgumentOutOfRangeException(nameof(tokenWeights), $"Non-finite token weight at index {t}: {w}");
+                }
+                if (w != 0.0f)
+                {
+                    validSeqIndices[validCount] = t;
+                    validWeightsArr[validCount] = w;
+                    validCount++;
+                }
+            }
+        }
+
+        if (validCount == 0) return 0.0f;
+
+        var gpu = gpuEngine;
+        bool useGpuTiles = gpu != null &&
+                           gpu.LmHeadWeight != IntPtr.Zero &&
+                           gpu.SupportsForwardGemm(lmHeadType) &&
+                           gpu.SupportsBackwardGemm(lmHeadType);
+
+        int actualTileSize = Math.Min(VocabTileSize, vocabSize);
+        int numTiles = (vocabSize + actualTileSize - 1) / actualTileSize;
+        int rowBytes = (int)GgufTypes.GetRowBytes(lmHeadType, hiddenDim);
+        float invCap = logitSoftcap > 0.0f ? 1.0f / logitSoftcap : 0.0f;
+
+        nuint validHiddenBytes = checked((nuint)validCount * (nuint)hiddenDim * sizeof(float));
+        float* pValidHidden = (float*)NativeMemory.AlignedAlloc(validHiddenBytes, 64);
+        float* pValidGrad = (float*)NativeMemory.AlignedAlloc(validHiddenBytes, 64);
+        int* validTargetIds = (int*)NativeMemory.Alloc(checked((nuint)validCount), sizeof(int));
+        float* pTileLogits = (float*)NativeMemory.AlignedAlloc(checked((nuint)validCount * (nuint)actualTileSize * sizeof(float)), 64);
+        float* runningMax = (float*)NativeMemory.Alloc(checked((nuint)validCount), sizeof(float));
+        int* runningArgMax = (int*)NativeMemory.Alloc(checked((nuint)validCount), sizeof(int));
+        double* runningSumOther = (double*)NativeMemory.Alloc(checked((nuint)validCount), sizeof(double));
+        float* targetLogits = (float*)NativeMemory.Alloc(checked((nuint)validCount), sizeof(float));
+        double* invDenom = (double*)NativeMemory.Alloc(checked((nuint)validCount), sizeof(double));
+
+        try
+        {
+            NativeMemory.Clear(pValidGrad, validHiddenBytes);
+            nuint rowCopyBytes = checked((nuint)hiddenDim * sizeof(float));
+            for (int i = 0; i < validCount; i++)
+            {
+                int t = validSeqIndices[i];
+                validTargetIds[i] = targetTokens[t];
+                Buffer.MemoryCopy(finalHidden + (long)t * hiddenDim, pValidHidden + (long)i * hiddenDim, rowCopyBytes, rowCopyBytes);
+                runningMax[i] = float.NegativeInfinity;
+                runningArgMax[i] = -1;
+                runningSumOther[i] = 0.0;
+                targetLogits[i] = 0.0f;
+            }
+
+            // PASS 1: Online Log-Sum-Exp stats
+            for (int tile = 0; tile < numTiles; tile++)
+            {
+                int vStart = tile * actualTileSize;
+                int vCount = Math.Min(actualTileSize, vocabSize - vStart);
+                byte* tileWeight = lmHeadWeight + (long)vStart * rowBytes;
+
+                if (useGpuTiles)
+                {
+                    gpu!.ForwardLmHeadTile(lmHeadType, vStart, vCount, pValidHidden, pTileLogits, hiddenDim, validCount);
+                }
+                else
+                {
+                    QuantKernels.MatMulBatch(lmHeadType, tileWeight, pValidHidden, pTileLogits, hiddenDim, vCount, validCount);
+                }
+
+                if (logitSoftcap > 0.0f)
+                {
+                    int totalElems = validCount * vCount;
+                    for (int idx = 0; idx < totalElems; idx++)
+                    {
+                        pTileLogits[idx] = logitSoftcap * MathF.Tanh(pTileLogits[idx] * invCap);
+                    }
+                }
+
+                for (int i = 0; i < validCount; i++)
+                {
+                    float* logits = pTileLogits + (long)i * vCount;
+                    int targetId = validTargetIds[i];
+                    if (targetId >= vStart && targetId < vStart + vCount)
+                    {
+                        targetLogits[i] = logits[targetId - vStart];
+                    }
+                    UpdateOnlineTileStats(logits, vStart, vCount, ref runningMax[i], ref runningArgMax[i], ref runningSumOther[i]);
+                }
+            }
+
+            double totalLoss = 0.0;
+            for (int i = 0; i < validCount; i++)
+            {
+                invDenom[i] = 1.0 / (1.0 + runningSumOther[i]);
+                double nll = Log1p(runningSumOther[i]) + ((double)runningMax[i] - (double)targetLogits[i]);
+                totalLoss += (double)validWeightsArr[i] * nll;
+            }
+
+            // PASS 2: Weighted analytical gradients via tiled transpose-GEMM
+            for (int tile = 0; tile < numTiles; tile++)
+            {
+                int vStart = tile * actualTileSize;
+                int vCount = Math.Min(actualTileSize, vocabSize - vStart);
+                byte* tileWeight = lmHeadWeight + (long)vStart * rowBytes;
+
+                if (numTiles > 1)
+                {
+                    if (useGpuTiles)
+                    {
+                        gpu!.ForwardLmHeadTile(lmHeadType, vStart, vCount, pValidHidden, pTileLogits, hiddenDim, validCount);
+                    }
+                    else
+                    {
+                        QuantKernels.MatMulBatch(lmHeadType, tileWeight, pValidHidden, pTileLogits, hiddenDim, vCount, validCount);
+                    }
+
+                    if (logitSoftcap > 0.0f)
+                    {
+                        int totalElems = validCount * vCount;
+                        for (int idx = 0; idx < totalElems; idx++)
+                        {
+                            pTileLogits[idx] = logitSoftcap * MathF.Tanh(pTileLogits[idx] * invCap);
+                        }
+                    }
+                }
+
+                int vStartSnap = vStart;
+                int vCountSnap = vCount;
+                Parallel.For(0, validCount, i =>
+                {
+                    float* row = pTileLogits + (long)i * vCountSnap;
+                    float[]? sech2 = logitSoftcap > 0.0f ? ArrayPool<float>.Shared.Rent(vCountSnap) : null;
+                    try
+                    {
+                        if (sech2 != null)
+                        {
+                            for (int v = 0; v < vCountSnap; v++)
+                            {
+                                float th = row[v] * invCap;
+                                sech2[v] = 1.0f - th * th;
+                            }
+                        }
+
+                        WriteTiledSoftmaxCrossEntropyGradients(
+                            row,
+                            vStartSnap,
+                            vCountSnap,
+                            validTargetIds[i],
+                            runningMax[i],
+                            runningArgMax[i],
+                            runningSumOther[i],
+                            invDenom[i],
+                            validWeightsArr[i]);
+
+                        if (sech2 != null)
+                        {
+                            for (int v = 0; v < vCountSnap; v++)
+                            {
+                                row[v] *= sech2[v];
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        if (sech2 != null) ArrayPool<float>.Shared.Return(sech2);
+                    }
+                });
+
+                if (useGpuTiles)
+                {
+                    gpu!.AccumulateLmHeadTileBackward(lmHeadType, vStart, vCount, pTileLogits, pValidGrad, hiddenDim, validCount);
+                }
+                else
+                {
+                    LoraKernels.AccumulateBaseBackward(
+                        lmHeadType,
+                        tileWeight,
+                        pTileLogits,
+                        pValidGrad,
+                        validCount,
+                        hiddenDim,
+                        vCount);
+                }
+            }
+
+            ScatterValidGradients(pValidGrad, dFinalHidden, validSeqIndices, validCount, hiddenDim);
+            return (float)totalLoss;
+        }
+        finally
+        {
+            NativeMemory.AlignedFree(pValidHidden);
+            NativeMemory.AlignedFree(pValidGrad);
+            NativeMemory.Free(validTargetIds);
+            NativeMemory.AlignedFree(pTileLogits);
+            NativeMemory.Free(runningMax);
+            NativeMemory.Free(runningArgMax);
+            NativeMemory.Free(runningSumOther);
+            NativeMemory.Free(targetLogits);
+            NativeMemory.Free(invDenom);
+        }
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void ScatterValidGradients(float* pValidGrad, float* dFinalHidden, int[] validSeqIndices, int validCount, int hiddenDim)
     {

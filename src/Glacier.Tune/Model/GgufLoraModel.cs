@@ -788,6 +788,202 @@ public sealed unsafe class GgufLoraModel : IDisposable
             logitSoftcap: _weights.FinalLogitSoftcapping);
     }
 
+    /// <summary>
+    /// Computes exact per-token log-probabilities <c>log P(targetTokens[t] | inputTokens[0..t])</c>
+    /// for all positions without allocating gradients. Ignored target positions (<c>&lt; 0</c>) receive <c>0.0f</c>.
+    /// </summary>
+    public float[] ComputePerTokenLogProbs(int[] inputTokens, int[] targetTokens, out int validTokenCount)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentNullException.ThrowIfNull(inputTokens);
+        ArgumentNullException.ThrowIfNull(targetTokens);
+
+        int seqLen = inputTokens.Length;
+        if (seqLen < 1)
+        {
+            validTokenCount = 0;
+            return [];
+        }
+
+        for (int t = 0; t < seqLen; t++)
+        {
+            int token = inputTokens[t];
+            if ((uint)token >= (uint)VocabSize)
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(inputTokens),
+                    $"Input token ID {token} at index {t} is outside vocabulary bounds [0, {VocabSize}).");
+            }
+        }
+
+        var currentX = new Tensor<float>(seqLen, HiddenDim);
+        ExtractScaledEmbeddings(inputTokens, currentX);
+
+        Tensor<float>[]? pleInputs = ComputeDirectPleInputs(inputTokens, currentX);
+        using var sharedKv = _gemma4Blocks.Count > 0 ? new Gemma4SharedKvContext() : null;
+        BindGemma4Context(pleInputs, sharedKv);
+        try
+        {
+            for (int l = 0; l < _layerBlocks.Count; l++)
+            {
+                var nextX = _layerBlocks[l].Forward(currentX, seqLen, saveActivations: false, out _);
+                currentX.Dispose();
+                currentX = nextX;
+            }
+        }
+        finally
+        {
+            BindGemma4Context(null, null);
+            DisposePleInputs(pleInputs);
+        }
+
+        using var finalNormOut = new Tensor<float>(seqLen, HiddenDim);
+        using (var wFinalNorm = Tensor<float>.FromSpan(new ReadOnlySpan<float>(_weights.OutNormWeight, HiddenDim), [HiddenDim]))
+        {
+            ElementwiseKernels.RMSNorm(currentX, wFinalNorm, finalNormOut, _weights.RmsNormEps);
+        }
+        currentX.Dispose();
+
+        return FusedCrossEntropyLoss.ComputePerTokenLogProbs(
+            (float*)finalNormOut.DataPointer,
+            targetTokens,
+            _weights.OutType,
+            _weights.OutWeight,
+            seqLen,
+            HiddenDim,
+            VocabSize,
+            out validTokenCount,
+            _gpuEngine,
+            logitSoftcap: _weights.FinalLogitSoftcapping);
+    }
+
+    /// <summary>
+    /// Autoregressively samples a completion from the current policy (with active LoRA/PiSSA adapters)
+    /// using temperature and nucleus (top-p) sampling. Set <paramref name="temperature"/> <c>&lt;= 0</c> for greedy decoding.
+    /// </summary>
+    public int[] GenerateCompletion(
+        ReadOnlySpan<int> promptTokens,
+        int maxNewTokens,
+        float temperature = 0.7f,
+        float topP = 0.95f,
+        int? seed = null,
+        IReadOnlySet<int>? stopTokenIds = null)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (promptTokens.IsEmpty)
+            throw new ArgumentException("Prompt token sequence must not be empty.", nameof(promptTokens));
+        if (maxNewTokens <= 0)
+            return [];
+
+        var rng = seed.HasValue ? new Random(seed.Value) : Random.Shared;
+        var context = new List<int>(promptTokens.Length + maxNewTokens);
+        for (int i = 0; i < promptTokens.Length; i++) context.Add(promptTokens[i]);
+
+        var generated = new List<int>(maxNewTokens);
+        int eosToken = _tokenizer.EosTokenId;
+
+        for (int step = 0; step < maxNewTokens; step++)
+        {
+            using var logitsTensor = ForwardLastTokenLogits(CollectionsMarshal.AsSpan(context));
+            int nextToken = SampleNextToken(logitsTensor.AsSpan(), temperature, topP, rng);
+            generated.Add(nextToken);
+            context.Add(nextToken);
+
+            if ((eosToken >= 0 && nextToken == eosToken) || (stopTokenIds != null && stopTokenIds.Contains(nextToken)))
+            {
+                break;
+            }
+        }
+
+        return generated.ToArray();
+    }
+
+    private static int SampleNextToken(ReadOnlySpan<float> logits, float temperature, float topP, Random rng)
+    {
+        int vocab = logits.Length;
+        if (vocab == 0) return 0;
+
+        if (temperature <= 0f)
+        {
+            int bestIdx = 0;
+            float bestVal = logits[0];
+            for (int v = 1; v < vocab; v++)
+            {
+                if (logits[v] > bestVal)
+                {
+                    bestVal = logits[v];
+                    bestIdx = v;
+                }
+            }
+            return bestIdx;
+        }
+
+        float invTemp = 1.0f / temperature;
+        float maxVal = float.NegativeInfinity;
+        for (int v = 0; v < vocab; v++)
+        {
+            float scaled = logits[v] * invTemp;
+            if (scaled > maxVal) maxVal = scaled;
+        }
+
+        float[] probs = ArrayPool<float>.Shared.Rent(vocab);
+        int[] indices = ArrayPool<int>.Shared.Rent(vocab);
+        try
+        {
+            double sum = 0.0;
+            for (int v = 0; v < vocab; v++)
+            {
+                double p = Math.Exp((double)(logits[v] * invTemp) - maxVal);
+                probs[v] = (float)p;
+                indices[v] = v;
+                sum += p;
+            }
+            if (sum <= 0.0 || !double.IsFinite(sum)) return 0;
+
+            float invSum = (float)(1.0 / sum);
+            for (int v = 0; v < vocab; v++) probs[v] *= invSum;
+
+            if (topP > 0f && topP < 1.0f)
+            {
+                Array.Sort(probs, indices, 0, vocab);
+                // Array.Sort sorts ascending; walk descending from vocab - 1
+                double cum = 0.0;
+                int start = vocab - 1;
+                for (int i = vocab - 1; i >= 0; i--)
+                {
+                    cum += probs[i];
+                    start = i;
+                    if (cum >= topP) break;
+                }
+
+                double target = rng.NextDouble() * cum;
+                double acc = 0.0;
+                for (int i = vocab - 1; i >= start; i--)
+                {
+                    acc += probs[i];
+                    if (acc >= target) return indices[i];
+                }
+                return indices[vocab - 1];
+            }
+            else
+            {
+                double target = rng.NextDouble();
+                double acc = 0.0;
+                for (int v = 0; v < vocab; v++)
+                {
+                    acc += probs[v];
+                    if (acc >= target) return v;
+                }
+                return vocab - 1;
+            }
+        }
+        finally
+        {
+            ArrayPool<float>.Shared.Return(probs);
+            ArrayPool<int>.Shared.Return(indices);
+        }
+    }
+
     private float EvaluateLossResident(
         Glacier.Tune.Gpu.GpuLoraEngine gpu,
         int[] inputTokens,
@@ -1106,6 +1302,416 @@ public sealed unsafe class GgufLoraModel : IDisposable
             }
 
             return loss;
+        }
+        finally
+        {
+            BindGemma4Context(null, null);
+            DisposePleInputs(pleInputs);
+            for (int l = 0; l < LayerCount; l++)
+            {
+                layerStates[l]?.Dispose();
+                layerInputs[l]?.Dispose();
+            }
+            xFinalLayer?.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// Executes forward pass and exact per-token weighted NLL backpropagation
+    /// (<c>L = sum_t tokenWeights[t] * (-log P(targetTokens[t] | x[0..t]))</c>) through all layers
+    /// to accumulate exact RLVR (Dr. GRPO / DAPO / GSPO) gradients into all enabled LoRA/PiSSA adapters.
+    /// </summary>
+    public unsafe float ForwardWeightedNllAndBackward(
+        int[] inputTokens,
+        int[] targetTokens,
+        ReadOnlySpan<float> tokenWeights,
+        bool checkpointActivations = false)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentNullException.ThrowIfNull(inputTokens);
+        ArgumentNullException.ThrowIfNull(targetTokens);
+
+        int seqLen = inputTokens.Length;
+        if (seqLen < 1) return 0f;
+        if (tokenWeights.Length < seqLen)
+            throw new ArgumentException($"tokenWeights length ({tokenWeights.Length}) must be >= seqLen ({seqLen}).", nameof(tokenWeights));
+
+        bool anyNonZero = false;
+        for (int t = 0; t < seqLen; t++)
+        {
+            int token = inputTokens[t];
+            if ((uint)token >= (uint)VocabSize)
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(inputTokens),
+                    $"Input token ID {token} at index {t} is outside vocabulary bounds [0, {VocabSize}).");
+            }
+            if (t < targetTokens.Length && targetTokens[t] >= 0 && targetTokens[t] < VocabSize && tokenWeights[t] != 0f)
+            {
+                anyNonZero = true;
+            }
+        }
+        if (!anyNonZero) return 0f;
+
+        var x0 = new Tensor<float>(seqLen, HiddenDim);
+        ExtractScaledEmbeddings(inputTokens, x0);
+
+        Tensor<float>[]? pleInputs = ComputeDirectPleInputs(inputTokens, x0);
+        using var sharedKv = _gemma4Blocks.Count > 0 ? new Gemma4SharedKvContext() : null;
+        BindGemma4Context(pleInputs, sharedKv);
+
+        var layerInputs = new Tensor<float>[LayerCount];
+        var layerStates = new IDisposable?[LayerCount];
+        Tensor<float> currentX = x0;
+        Tensor<float>? xFinalLayer = null;
+        Tensor<float>? currentDX = null;
+
+        try
+        {
+            for (int l = 0; l < LayerCount; l++)
+            {
+                layerInputs[l] = currentX;
+                currentX = _layerBlocks[l].Forward(currentX, seqLen, saveActivations: !checkpointActivations, out layerStates[l]);
+            }
+            xFinalLayer = currentX;
+
+            using var finalNormOut = new Tensor<float>(seqLen, HiddenDim);
+            using (var wFinalNorm = Tensor<float>.FromSpan(new ReadOnlySpan<float>(_weights.OutNormWeight, HiddenDim), [HiddenDim]))
+            {
+                ElementwiseKernels.RMSNorm(xFinalLayer, wFinalNorm, finalNormOut, _weights.RmsNormEps);
+            }
+
+            using var dFinalNormOut = new Tensor<float>(seqLen, HiddenDim);
+            float loss = FusedCrossEntropyLoss.ComputeWeightedNllAndGradients(
+                (float*)finalNormOut.DataPointer,
+                targetTokens,
+                tokenWeights,
+                _weights.OutType,
+                _weights.OutWeight,
+                (float*)dFinalNormOut.DataPointer,
+                seqLen,
+                HiddenDim,
+                VocabSize,
+                _gpuEngine,
+                logitSoftcap: _weights.FinalLogitSoftcapping);
+
+            using var dXFinalLayer = new Tensor<float>(seqLen, HiddenDim);
+            using (var wFinalNorm = Tensor<float>.FromSpan(new ReadOnlySpan<float>(_weights.OutNormWeight, HiddenDim), [HiddenDim]))
+            {
+                ElementwiseKernels.RMSNormBackward(dFinalNormOut, xFinalLayer, wFinalNorm, dXFinalLayer, null, _weights.RmsNormEps);
+            }
+
+            currentDX = dXFinalLayer;
+            for (int l = LayerCount - 1; l >= 0; l--)
+            {
+                var xIn = layerInputs[l];
+                IDisposable state;
+                if (checkpointActivations)
+                {
+                    using var recomputedOut = _layerBlocks[l].Forward(xIn, seqLen, saveActivations: true, out var st);
+                    state = st!;
+                }
+                else
+                {
+                    state = layerStates[l]!;
+                    layerStates[l] = null;
+                }
+
+                var dXPrev = _layerBlocks[l].Backward(currentDX, state, xIn, seqLen);
+                state.Dispose();
+
+                if (!ReferenceEquals(currentDX, dXFinalLayer))
+                {
+                    currentDX.Dispose();
+                }
+                currentDX = dXPrev;
+            }
+
+            if (!ReferenceEquals(currentDX, dXFinalLayer))
+            {
+                currentDX?.Dispose();
+                currentDX = null;
+            }
+
+            return loss;
+        }
+        finally
+        {
+            BindGemma4Context(null, null);
+            DisposePleInputs(pleInputs);
+            for (int l = 0; l < LayerCount; l++)
+            {
+                layerStates[l]?.Dispose();
+                layerInputs[l]?.Dispose();
+            }
+            xFinalLayer?.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// Executes on-policy Generalized Knowledge Distillation (GKD: Forward-KL, Reverse-KL, or Generalized beta-JSD)
+    /// against <paramref name="teacherModel"/> over valid completion positions in <paramref name="targetTokens"/>,
+    /// backpropagating exact logit-divergence + optional CE gradients into all enabled student LoRA/PiSSA adapters.
+    /// </summary>
+    public unsafe double ForwardGkdLogitDistillationAndBackward(
+        int[] inputTokens,
+        int[] targetTokens,
+        GgufLoraModel teacherModel,
+        DistillationDivergence divergence = DistillationDivergence.ReverseKl,
+        float temperature = 1.0f,
+        float kdAlpha = 1.0f,
+        float jsdBeta = 0.5f,
+        float lossScale = 1.0f,
+        bool checkpointActivations = false)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentNullException.ThrowIfNull(inputTokens);
+        ArgumentNullException.ThrowIfNull(targetTokens);
+        ArgumentNullException.ThrowIfNull(teacherModel);
+        if (teacherModel.VocabSize != VocabSize)
+            throw new ArgumentException($"Teacher vocabSize ({teacherModel.VocabSize}) does not match student vocabSize ({VocabSize}).", nameof(teacherModel));
+
+        int seqLen = inputTokens.Length;
+        if (seqLen < 1) return 0.0;
+
+        int[] validSeqIndices = new int[seqLen];
+        int[] validTargetIds = new int[seqLen];
+        int validCount = 0;
+        for (int t = 0; t < seqLen; t++)
+        {
+            int token = inputTokens[t];
+            if ((uint)token >= (uint)VocabSize)
+            {
+                throw new ArgumentOutOfRangeException(nameof(inputTokens), $"Input token ID {token} at index {t} is outside [0, {VocabSize}).");
+            }
+            if (t < targetTokens.Length && targetTokens[t] >= 0 && targetTokens[t] < VocabSize)
+            {
+                validSeqIndices[validCount] = t;
+                validTargetIds[validCount] = targetTokens[t];
+                validCount++;
+            }
+        }
+        if (validCount == 0 || lossScale == 0f) return 0.0;
+
+        // 1. Compute teacher logits for the sequence (forward-only, zero gradients on teacher)
+        using var teacherFullLogits = teacherModel.ForwardLogits(inputTokens);
+
+        // 2. Run student forward pass through all blocks
+        var x0 = new Tensor<float>(seqLen, HiddenDim);
+        ExtractScaledEmbeddings(inputTokens, x0);
+
+        Tensor<float>[]? pleInputs = ComputeDirectPleInputs(inputTokens, x0);
+        using var sharedKv = _gemma4Blocks.Count > 0 ? new Gemma4SharedKvContext() : null;
+        BindGemma4Context(pleInputs, sharedKv);
+
+        var layerInputs = new Tensor<float>[LayerCount];
+        var layerStates = new IDisposable?[LayerCount];
+        Tensor<float> currentX = x0;
+        Tensor<float>? xFinalLayer = null;
+        Tensor<float>? currentDX = null;
+
+        try
+        {
+            for (int l = 0; l < LayerCount; l++)
+            {
+                layerInputs[l] = currentX;
+                currentX = _layerBlocks[l].Forward(currentX, seqLen, saveActivations: !checkpointActivations, out layerStates[l]);
+            }
+            xFinalLayer = currentX;
+
+            using var finalNormOut = new Tensor<float>(seqLen, HiddenDim);
+            using (var wFinalNorm = Tensor<float>.FromSpan(new ReadOnlySpan<float>(_weights.OutNormWeight, HiddenDim), [HiddenDim]))
+            {
+                ElementwiseKernels.RMSNorm(xFinalLayer, wFinalNorm, finalNormOut, _weights.RmsNormEps);
+            }
+
+            // 3. Process valid completion positions in bounded token chunks to keep [chunk x Vocab] memory tight
+            int chunkTokens = Math.Max(1, Math.Min(validCount, Math.Max(1, (16 * 1024 * 1024) / Math.Max(1, VocabSize * sizeof(float)))));
+            using var dFinalNormOut = Tensor<float>.Zeros(seqLen, HiddenDim);
+
+            float[] studentChunkLogits = ArrayPool<float>.Shared.Rent(checked(chunkTokens * VocabSize));
+            float[] teacherChunkLogits = ArrayPool<float>.Shared.Rent(checked(chunkTokens * VocabSize));
+            float[] dStudentChunkLogits = ArrayPool<float>.Shared.Rent(checked(chunkTokens * VocabSize));
+            int[] chunkTargets = new int[chunkTokens];
+            float[] chunkHidden = ArrayPool<float>.Shared.Rent(checked(chunkTokens * HiddenDim));
+            float[] chunkDHidden = ArrayPool<float>.Shared.Rent(checked(chunkTokens * HiddenDim));
+
+            double totalLossWeighted = 0.0;
+            float softcap = _weights.FinalLogitSoftcapping;
+            float invCap = softcap > 0f ? 1.0f / softcap : 0f;
+            bool useGpuLmHead = _gpuEngine != null &&
+                                _gpuEngine.LmHeadWeight != IntPtr.Zero &&
+                                _gpuEngine.SupportsForwardGemm(_weights.OutType) &&
+                                _gpuEngine.SupportsBackwardGemm(_weights.OutType);
+            int rowBytes = (int)GgufTypes.GetRowBytes(_weights.OutType, HiddenDim);
+
+            try
+            {
+                for (int offset = 0; offset < validCount; offset += chunkTokens)
+                {
+                    int curCount = Math.Min(chunkTokens, validCount - offset);
+                    fixed (float* pChunkH = chunkHidden, pChunkDH = chunkDHidden, pStudLog = studentChunkLogits, pTeachLog = teacherChunkLogits, pDLog = dStudentChunkLogits)
+                    {
+                        for (int i = 0; i < curCount; i++)
+                        {
+                            int seqIdx = validSeqIndices[offset + i];
+                            chunkTargets[i] = validTargetIds[offset + i];
+                            Buffer.MemoryCopy(
+                                (float*)finalNormOut.DataPointer + (long)seqIdx * HiddenDim,
+                                pChunkH + (long)i * HiddenDim,
+                                (ulong)(HiddenDim * sizeof(float)),
+                                (ulong)(HiddenDim * sizeof(float)));
+                            Buffer.MemoryCopy(
+                                (float*)teacherFullLogits.DataPointer + (long)seqIdx * VocabSize,
+                                pTeachLog + (long)i * VocabSize,
+                                (ulong)(VocabSize * sizeof(float)),
+                                (ulong)(VocabSize * sizeof(float)));
+                        }
+
+                        if (useGpuLmHead)
+                        {
+                            _gpuEngine!.ComputeLmHeadLogits(_weights.OutType, _gpuEngine.LmHeadWeight, pChunkH, pStudLog, HiddenDim, VocabSize, curCount);
+                        }
+                        else
+                        {
+                            QuantKernels.MatMulBatch(_weights.OutType, _weights.OutWeight, pChunkH, pStudLog, HiddenDim, VocabSize, curCount);
+                        }
+
+                        int elems = checked(curCount * VocabSize);
+                        if (softcap > 0f)
+                        {
+                            for (int e = 0; e < elems; e++)
+                            {
+                                pStudLog[e] = softcap * MathF.Tanh(pStudLog[e] * invCap);
+                            }
+                        }
+
+                        double chunkLoss = DistillationLoss.ComputeGkdLogitDivergenceAndCe(
+                            studentChunkLogits.AsSpan(0, elems),
+                            teacherChunkLogits.AsSpan(0, elems),
+                            chunkTargets.AsSpan(0, curCount),
+                            curCount,
+                            VocabSize,
+                            temperature,
+                            kdAlpha,
+                            dStudentChunkLogits.AsSpan(0, elems),
+                            divergence,
+                            jsdBeta);
+                        totalLossWeighted += chunkLoss * curCount;
+
+                        // Rescale chunk average gradient to global validCount average * lossScale (and sech^2 for softcap)
+                        float gradScale = lossScale * ((float)curCount / validCount);
+                        if (softcap > 0f)
+                        {
+                            for (int e = 0; e < elems; e++)
+                            {
+                                float th = pStudLog[e] * invCap;
+                                pDLog[e] *= gradScale * (1.0f - th * th);
+                            }
+                        }
+                        else if (gradScale != 1.0f)
+                        {
+                            for (int e = 0; e < elems; e++)
+                            {
+                                pDLog[e] *= gradScale;
+                            }
+                        }
+
+                        Array.Clear(chunkDHidden, 0, checked(curCount * HiddenDim));
+                        if (useGpuLmHead)
+                        {
+                            int tileSz = Math.Min(FusedCrossEntropyLoss.VocabTileSize, VocabSize);
+                            float[] tileBuf = ArrayPool<float>.Shared.Rent(checked(curCount * tileSz));
+                            try
+                            {
+                                fixed (float* pTile = tileBuf)
+                                {
+                                    for (int vStart = 0; vStart < VocabSize; vStart += tileSz)
+                                    {
+                                        int vCount = Math.Min(tileSz, VocabSize - vStart);
+                                        for (int r = 0; r < curCount; r++)
+                                        {
+                                            Buffer.MemoryCopy(
+                                                pDLog + (long)r * VocabSize + vStart,
+                                                pTile + (long)r * vCount,
+                                                (ulong)(vCount * sizeof(float)),
+                                                (ulong)(vCount * sizeof(float)));
+                                        }
+                                        _gpuEngine!.AccumulateLmHeadTileBackward(_weights.OutType, vStart, vCount, pTile, pChunkDH, HiddenDim, curCount);
+                                    }
+                                }
+                            }
+                            finally
+                            {
+                                ArrayPool<float>.Shared.Return(tileBuf);
+                            }
+                        }
+                        else
+                        {
+                            LoraKernels.AccumulateBaseBackward(_weights.OutType, _weights.OutWeight, pDLog, pChunkDH, curCount, HiddenDim, VocabSize);
+                        }
+
+                        for (int i = 0; i < curCount; i++)
+                        {
+                            int seqIdx = validSeqIndices[offset + i];
+                            Buffer.MemoryCopy(
+                                pChunkDH + (long)i * HiddenDim,
+                                (float*)dFinalNormOut.DataPointer + (long)seqIdx * HiddenDim,
+                                (ulong)(HiddenDim * sizeof(float)),
+                                (ulong)(HiddenDim * sizeof(float)));
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                ArrayPool<float>.Shared.Return(studentChunkLogits);
+                ArrayPool<float>.Shared.Return(teacherChunkLogits);
+                ArrayPool<float>.Shared.Return(dStudentChunkLogits);
+                ArrayPool<float>.Shared.Return(chunkHidden);
+                ArrayPool<float>.Shared.Return(chunkDHidden);
+            }
+
+            // 4. Backprop through Final Output RMSNorm and all transformer/hybrid blocks
+            using var dXFinalLayer = new Tensor<float>(seqLen, HiddenDim);
+            using (var wFinalNorm = Tensor<float>.FromSpan(new ReadOnlySpan<float>(_weights.OutNormWeight, HiddenDim), [HiddenDim]))
+            {
+                ElementwiseKernels.RMSNormBackward(dFinalNormOut, xFinalLayer, wFinalNorm, dXFinalLayer, null, _weights.RmsNormEps);
+            }
+
+            currentDX = dXFinalLayer;
+            for (int l = LayerCount - 1; l >= 0; l--)
+            {
+                var xIn = layerInputs[l];
+                IDisposable state;
+                if (checkpointActivations)
+                {
+                    using var recomputedOut = _layerBlocks[l].Forward(xIn, seqLen, saveActivations: true, out var st);
+                    state = st!;
+                }
+                else
+                {
+                    state = layerStates[l]!;
+                    layerStates[l] = null;
+                }
+
+                var dXPrev = _layerBlocks[l].Backward(currentDX, state, xIn, seqLen);
+                state.Dispose();
+
+                if (!ReferenceEquals(currentDX, dXFinalLayer))
+                {
+                    currentDX.Dispose();
+                }
+                currentDX = dXPrev;
+            }
+
+            if (!ReferenceEquals(currentDX, dXFinalLayer))
+            {
+                currentDX?.Dispose();
+                currentDX = null;
+            }
+
+            return totalLossWeighted / validCount;
         }
         finally
         {
@@ -1494,6 +2100,8 @@ public sealed unsafe class GgufLoraModel : IDisposable
 
         int loadedCount = 0;
         int loadedPissaCount = 0;
+        var seenPissaA = new HashSet<LoraAdapter>(ReferenceEqualityComparer.Instance);
+        var seenPissaB = new HashSet<LoraAdapter>(ReferenceEqualityComparer.Instance);
 
         for (int t = 0; t < tensorCount; t++)
         {
@@ -1514,7 +2122,7 @@ public sealed unsafe class GgufLoraModel : IDisposable
             if (byteCount > fs.Length - fs.Position)
                 throw new InvalidDataException($"Truncated LoRA binary payload for '{name}': expected {byteCount} bytes, only {fs.Length - fs.Position} remaining.");
 
-            Tensor<float>? targetTensor = FindTargetTensor(name, dim0, dim1, out bool needsTranspose, out bool isPissaTensor);
+            Tensor<float>? targetTensor = FindTargetTensor(name, dim0, dim1, out bool needsTranspose, out LoraAdapter? matchedAdapter, out string matchedMatrix);
             if (targetTensor != null)
             {
                 if (elemCount != targetTensor.ElementCount)
@@ -1549,7 +2157,16 @@ public sealed unsafe class GgufLoraModel : IDisposable
                     System.Buffers.ArrayPool<float>.Shared.Return(temp);
                 }
                 loadedCount++;
-                if (isPissaTensor) loadedPissaCount++;
+                if (matchedAdapter != null && matchedMatrix == "pissa_a")
+                {
+                    loadedPissaCount++;
+                    seenPissaA.Add(matchedAdapter);
+                }
+                else if (matchedAdapter != null && matchedMatrix == "pissa_b")
+                {
+                    loadedPissaCount++;
+                    seenPissaB.Add(matchedAdapter);
+                }
             }
             else
             {
@@ -1578,10 +2195,16 @@ public sealed unsafe class GgufLoraModel : IDisposable
         {
             foreach (var adapter in EnumerateAllAdapters())
             {
-                if (adapter.HasPartialPissaResidual)
+                bool hasA = seenPissaA.Contains(adapter);
+                bool hasB = seenPissaB.Contains(adapter);
+                if (hasA != hasB || adapter.HasPartialPissaResidual)
                 {
                     adapter.ClearPissaResidual();
                     throw new InvalidDataException($"LoRA adapter '{binPath}' contains an incomplete PiSSA residual pair (both pissa_a and pissa_b are required).");
+                }
+                if (!hasA && !hasB)
+                {
+                    adapter.ClearPissaResidual();
                 }
             }
         }
@@ -1601,10 +2224,11 @@ public sealed unsafe class GgufLoraModel : IDisposable
         GlacierDiagnostics.LogInformation($"[LORA] Successfully loaded {loadedCount}/{tensorCount} adapter tensors across {Math.Min(layerCount, _layerBlocks.Count)} layers (rank={rank}, alpha={alpha}).");
     }
 
-    private Tensor<float>? FindTargetTensor(string name, int dim0, int dim1, out bool needsTranspose, out bool isPissaTensor)
+    private Tensor<float>? FindTargetTensor(string name, int dim0, int dim1, out bool needsTranspose, out LoraAdapter? matchedAdapter, out string matchedMatrix)
     {
         needsTranspose = false;
-        isPissaTensor = false;
+        matchedAdapter = null;
+        matchedMatrix = string.Empty;
         var parts = name.Split('.');
         if (parts.Length >= 5 && parts[0] == "blk" && parts[^1] == "weight" && int.TryParse(parts[1], out int layerIdx) && layerIdx >= 0 && layerIdx < _layerBlocks.Count)
         {
@@ -1623,10 +2247,11 @@ public sealed unsafe class GgufLoraModel : IDisposable
                     "pissa_b" => adapter.EnsurePissaBaseB(),
                     _ => null
                 };
-                isPissaTensor = matrix is "pissa_a" or "pissa_b";
 
                 if (tensor != null)
                 {
+                    matchedAdapter = adapter;
+                    matchedMatrix = matrix;
                     if (tensor.Shape[0] == dim0 && tensor.Shape[1] == dim1)
                     {
                         needsTranspose = false;
