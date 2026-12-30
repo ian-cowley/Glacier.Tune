@@ -1,6 +1,7 @@
 <Solution>
   <Folder Name="/src/">
     <Project Path="src/Glacier.Tune/Glacier.Tune.csproj" />
+    <Project Path="src/Glacier.Tune.RepoLoraCli/Glacier.Tune.RepoLoraCli.csproj" />
   </Folder>
   <Folder Name="/samples/">
     <Project Path="samples/Glacier.Tune.Demo/Glacier.Tune.Demo.csproj" />
