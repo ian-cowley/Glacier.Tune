@@ -336,6 +336,105 @@ public sealed class RepoToLoraPipeline
         var gate = new BpbConsolidationGate(gateOptions);
         return gate.EvaluateTokens(baselineProvider, candidateProvider, domainSamples, anchorSamples, ct);
     }
+
+    /// <summary>
+    /// Scores corpus bits-per-byte using <see cref="TokenSurprisalScorer"/> (matching <see cref="BpbConsolidationGate"/>)
+    /// so single-model pipelines can record baseline BPB before training and candidate BPB after training without
+    /// double-loading model weights into VRAM/UMA.
+    /// </summary>
+    public static (double Bpb, long TotalBytes) ScoreCorpusBpb(
+        INextTokenLogitProvider provider,
+        IReadOnlyList<BpbTokenSample> samples,
+        BpbGateOptions? gateOptions = null,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(provider);
+        ArgumentNullException.ThrowIfNull(samples);
+
+        var opts = gateOptions ?? new BpbGateOptions();
+        var adaptOpts = opts.AdaptationOptions ?? OnlineAdaptationOptions.Disabled;
+        var scorer = new TokenSurprisalScorer(new NeuralProbabilityProvider(provider, opts.PrecisionBits, adaptOpts));
+
+        double totalBits = 0.0;
+        long totalBytes = 0;
+        for (int i = 0; i < samples.Count; i++)
+        {
+            ct.ThrowIfCancellationRequested();
+            var s = samples[i];
+            if (s.Tokens.Length == 0 || s.Utf8ByteCount <= 0) continue;
+
+            var res = scorer.ScoreTokens(s.Tokens, s.Utf8ByteCount, opts.UseBosToken, ct);
+            double bits = opts.UseQuantizedBpb ? res.TotalQuantizedBits : res.TotalExactBits;
+            if (!double.IsFinite(bits))
+                return (double.PositiveInfinity, totalBytes + s.Utf8ByteCount);
+
+            totalBits += bits;
+            totalBytes += s.Utf8ByteCount;
+        }
+
+        double bpb = totalBytes > 0 ? totalBits / totalBytes : 0.0;
+        return (bpb, totalBytes);
+    }
+
+    /// <summary>
+    /// Builds a <see cref="BpbConsolidationGateReport"/> from pre-measured single-model before/after BPB scores.
+    /// </summary>
+    public static BpbConsolidationGateReport BuildBpbReportFromScores(
+        double baseDomainBpb,
+        double candDomainBpb,
+        double baseAnchorBpb,
+        double candAnchorBpb,
+        int domainSampleCount,
+        int anchorSampleCount,
+        long domainBytes,
+        long anchorBytes,
+        TimeSpan elapsed,
+        BpbGateOptions? gateOptions = null)
+    {
+        var opts = gateOptions ?? new BpbGateOptions();
+        bool finite = double.IsFinite(baseDomainBpb) && double.IsFinite(candDomainBpb) &&
+                      double.IsFinite(baseAnchorBpb) && double.IsFinite(candAnchorBpb);
+        double domainGain = baseDomainBpb - candDomainBpb;
+        double anchorRegression = candAnchorBpb - baseAnchorBpb;
+
+        bool accepted;
+        string reason;
+        if (!finite)
+        {
+            accepted = false;
+            reason = "REJECTED (Non-Finite Surprisal): Candidate or baseline produced non-finite bpb.";
+        }
+        else if (anchorRegression > opts.MaxAnchorBpbRegression)
+        {
+            accepted = false;
+            reason = $"REJECTED (Anchor Forgetting): Anchor regression {anchorRegression:+0.0000} bpb exceeds max allowed {opts.MaxAnchorBpbRegression:F4} bpb.";
+        }
+        else if (domainGain < opts.MinDomainBpbImprovement)
+        {
+            accepted = false;
+            reason = $"REJECTED (Insufficient Domain Gain): Domain bpb improvement {domainGain:+0.0000} bpb is below minimum {opts.MinDomainBpbImprovement:F4} bpb.";
+        }
+        else
+        {
+            accepted = true;
+            reason = $"ACCEPTED: Domain bpb improved by {domainGain:F4} bpb with anchor delta {anchorRegression:+0.0000;-0.0000} bpb.";
+        }
+
+        return new BpbConsolidationGateReport
+        {
+            Accepted = accepted,
+            DecisionReason = reason,
+            BaselineDomainBpb = baseDomainBpb,
+            CandidateDomainBpb = candDomainBpb,
+            BaselineAnchorBpb = baseAnchorBpb,
+            CandidateAnchorBpb = candAnchorBpb,
+            DomainSampleCount = domainSampleCount,
+            AnchorSampleCount = anchorSampleCount,
+            DomainBytesEvaluated = domainBytes,
+            AnchorBytesEvaluated = anchorBytes,
+            Elapsed = elapsed
+        };
+    }
 }
 
 /// <summary>
