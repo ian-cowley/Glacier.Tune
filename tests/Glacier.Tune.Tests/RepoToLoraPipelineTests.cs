@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.Threading.Tasks;
+using Glacier.Inference.Compression;
 using Glacier.Tune.ContextToWeights;
 using Glacier.Tune.Evaluation;
 using Xunit;
@@ -142,6 +143,67 @@ public sealed class RepoToLoraPipelineTests
         {
             Directory.Delete(repoDir, recursive: true);
             Directory.Delete(cacheDir, recursive: true);
+        }
+    }
+
+    private sealed class ConstantLogitProvider(int preferredToken, float preferredLogit, int vocabSize = 4) : INextTokenLogitProvider
+    {
+        public int VocabSize => vocabSize;
+        public int MaxSeqLen => 64;
+        public int BosTokenId => -1;
+        public void Reset() { }
+        public void ForwardToken(int tokenId, int position, Span<float> logitsOut)
+        {
+            logitsOut.Clear();
+            logitsOut[preferredToken] = preferredLogit;
+        }
+    }
+
+    [Fact]
+    public void LoadAnchorTraces_And_EvaluateBpbGate_AcceptsGain_AndRejectsAnchorForgetting()
+    {
+        string dir = Directory.CreateTempSubdirectory("glacier_anchor_bpb_").FullName;
+        try
+        {
+            string anchorPath = Path.Combine(dir, "anchor.jsonl");
+            File.WriteAllLines(anchorPath,
+            [
+                """{"text":"public int Add(int a, int b) => a + b;"}""",
+                """{"messages":[{"role":"user","content":"write helper"},{"role":"assistant","content":"return x * 2;"}]}""",
+                "plain anchor trace"
+            ]);
+            var traces = RepoToLoraPipeline.LoadAnchorTraces(anchorPath);
+            Assert.Equal(3, traces.Count);
+            Assert.Contains("Add", traces[0]);
+            Assert.Contains("write helper", traces[1]);
+            Assert.Equal("plain anchor trace", traces[2]);
+
+            // Domain prefers token 1; anchor prefers token 2.
+            // Candidate improves domain confidence on token 1 while preserving anchor token 2 -> ACCEPTED
+            var baseP = new ConstantLogitProvider(preferredToken: 2, preferredLogit: 2.0f);
+            var goodCand = new ConstantLogitProvider(preferredToken: 1, preferredLogit: 3.0f);
+            var domainSamples = new[] { new BpbTokenSample([0, 1, 1], Utf8ByteCount: 6) };
+            var anchorSamples = new[] { new BpbTokenSample([0, 2, 2], Utf8ByteCount: 6) };
+
+            // Rejects on anchor forgetting (domain improves on token 1, anchor token 2 regresses sharply)
+            var forgotReport = RepoToLoraPipeline.EvaluateBpbGate(baseP, goodCand, domainSamples, anchorSamples);
+            Assert.False(forgotReport.Accepted);
+            Assert.Contains("Anchor Forgetting", forgotReport.DecisionReason);
+
+            // Accepts when domain improves and anchor stays flat (real BpbConsolidationGate boundary)
+            var weakBase = new ConstantLogitProvider(preferredToken: 1, preferredLogit: 0.5f);
+            var anchorOnlyCand = new ConstantLogitProvider(preferredToken: 2, preferredLogit: 2.0f);
+            var acceptDomain = new[] { new BpbTokenSample([0, 2, 2], Utf8ByteCount: 6) };
+            var flatAnchor = new[] { new BpbTokenSample([0, 3, 3], Utf8ByteCount: 6) };
+            var acceptReport = RepoToLoraPipeline.EvaluateBpbGate(
+                weakBase, anchorOnlyCand, acceptDomain, flatAnchor,
+                new BpbGateOptions { MinDomainBpbImprovement = 0.02, MaxAnchorBpbRegression = 0.50 });
+            Assert.True(acceptReport.Accepted, acceptReport.DecisionReason);
+            Assert.True(acceptReport.DomainBpbImprovement > 0.02);
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
         }
     }
 }

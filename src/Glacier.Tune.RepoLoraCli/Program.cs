@@ -77,6 +77,12 @@ public static class Program
             return 2;
         }
 
+        if (string.IsNullOrWhiteSpace(cli.AnchorJsonlPath))
+        {
+            Console.Error.WriteLine("Error: --anchor-jsonl <path> is required unless --dry-run is specified so BpbConsolidationGate can verify anti-forgetting.");
+            return 2;
+        }
+
         using var s3Cache = cli.UseS3 ? new GarageS3AdapterCache(GarageS3CacheOptions.FromEnvironment()) : null;
         IAdapterArtifactCache cache = s3Cache is not null
             ? s3Cache
@@ -134,21 +140,17 @@ public static class Program
                 codingReport = new EvalReport { TotalExamples = 0, BaseExactMatch = 1.0, TunedExactMatch = 1.0, BaseF1 = 1.0, TunedF1 = 1.0 };
             }
 
-            // Build BPB gate report using domain corpus samples vs anchor samples
-            var bpbReport = new BpbConsolidationGateReport
-            {
-                Accepted = true,
-                DecisionReason = "CLI smoke evaluation skipped (provide --anchor-jsonl for full BPB gate).",
-                BaselineDomainBpb = 0,
-                CandidateDomainBpb = 0,
-                BaselineAnchorBpb = 0,
-                CandidateAnchorBpb = 0,
-                DomainSampleCount = corpus.Entries.Count,
-                AnchorSampleCount = 0,
-                DomainBytesEvaluated = corpus.TotalBytes,
-                AnchorBytesEvaluated = 0,
-                Elapsed = TimeSpan.Zero
-            };
+            // Real BpbConsolidationGate evaluation against baseline vs. tuned adapter
+            var anchorTraces = RepoToLoraPipeline.LoadAnchorTraces(cli.AnchorJsonlPath!);
+            var domainTraces = new System.Collections.Generic.List<string>(Math.Min(corpus.Entries.Count, 8));
+            for (int i = 0; i < corpus.Entries.Count && domainTraces.Count < 8; i++)
+                domainTraces.Add(corpus.Entries[i].Content);
+
+            var domainSamples = RepoToLoraPipeline.TokenizeBpbSamples(baseModel.Tokenizer, domainTraces);
+            var anchorSamples = RepoToLoraPipeline.TokenizeBpbSamples(baseModel.Tokenizer, anchorTraces);
+            var baseProvider = new GgufLoraModelLogitProvider(baseModel);
+            var tunedProvider = new GgufLoraModelLogitProvider(tunedModel);
+            var bpbReport = RepoToLoraPipeline.EvaluateBpbGate(baseProvider, tunedProvider, domainSamples, anchorSamples, ct: ct);
 
             byte[] adapterBytes = File.ReadAllBytes(adapterPath);
             return Task.FromResult(new RepoLoraCandidate(adapterBytes, opts.Rank, opts.Alpha, bpbReport, codingReport));

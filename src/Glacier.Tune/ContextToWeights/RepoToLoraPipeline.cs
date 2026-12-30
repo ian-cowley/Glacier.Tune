@@ -1,12 +1,19 @@
 namespace Glacier.Tune.ContextToWeights;
 
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using Glacier.Inference.Compression;
+using Glacier.Inference.Tokenizer;
 using Glacier.Tune.Evaluation;
+using Glacier.Tune.Model;
 
 /// <summary>
 /// Options for Pillar 26 Track A Cached Repo-to-LoRA distillation pipeline.
@@ -206,5 +213,172 @@ public sealed class RepoToLoraPipeline
             // Fallback for non-git fixture directories
         }
         return "nogit";
+    }
+
+    /// <summary>
+    /// Loads anchor text traces from a JSONL file supporting <c>{"text":"..."}</c>,
+    /// <c>{"content":"..."}</c>, <c>{"messages":[...]}</c>, JSON string literals, or plain non-empty lines.
+    /// </summary>
+    public static IReadOnlyList<string> LoadAnchorTraces(string anchorJsonlPath)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(anchorJsonlPath);
+        if (!File.Exists(anchorJsonlPath))
+            throw new FileNotFoundException($"Anchor JSONL file not found: {anchorJsonlPath}", anchorJsonlPath);
+
+        var traces = new List<string>();
+        foreach (string rawLine in File.ReadLines(anchorJsonlPath))
+        {
+            string line = rawLine.Trim();
+            if (line.Length == 0) continue;
+
+            if (line.StartsWith('{') || line.StartsWith('"'))
+            {
+                try
+                {
+                    using var doc = JsonDocument.Parse(line);
+                    var root = doc.RootElement;
+                    if (root.ValueKind == JsonValueKind.String)
+                    {
+                        string? s = root.GetString();
+                        if (!string.IsNullOrWhiteSpace(s)) traces.Add(s);
+                        continue;
+                    }
+                    if (root.ValueKind == JsonValueKind.Object)
+                    {
+                        if (root.TryGetProperty("text", out var textEl) && textEl.ValueKind == JsonValueKind.String &&
+                            textEl.GetString() is { Length: > 0 } t)
+                        {
+                            traces.Add(t);
+                            continue;
+                        }
+                        if (root.TryGetProperty("content", out var contentEl) && contentEl.ValueKind == JsonValueKind.String &&
+                            contentEl.GetString() is { Length: > 0 } c)
+                        {
+                            traces.Add(c);
+                            continue;
+                        }
+                        if (root.TryGetProperty("messages", out var msgsEl) && msgsEl.ValueKind == JsonValueKind.Array)
+                        {
+                            var sb = new StringBuilder();
+                            foreach (var m in msgsEl.EnumerateArray())
+                            {
+                                if (m.ValueKind == JsonValueKind.Object &&
+                                    m.TryGetProperty("content", out var mc) && mc.ValueKind == JsonValueKind.String)
+                                {
+                                    if (sb.Length > 0) sb.Append('\n');
+                                    sb.Append(mc.GetString());
+                                }
+                            }
+                            if (sb.Length > 0) traces.Add(sb.ToString());
+                            continue;
+                        }
+                    }
+                }
+                catch (JsonException ex)
+                {
+                    throw new InvalidDataException($"Malformed JSON line in anchor file '{anchorJsonlPath}': {ex.Message}", ex);
+                }
+            }
+            else
+            {
+                traces.Add(line);
+            }
+        }
+
+        if (traces.Count == 0)
+            throw new InvalidDataException($"Anchor file '{anchorJsonlPath}' contained zero usable traces.");
+
+        return traces;
+    }
+
+    /// <summary>
+    /// Tokenizes raw UTF-8 text traces into <see cref="BpbTokenSample"/> entries capped to <paramref name="maxTokensPerSample"/>.
+    /// </summary>
+    public static IReadOnlyList<BpbTokenSample> TokenizeBpbSamples(
+        BpeTokenizer tokenizer,
+        IReadOnlyList<string> traces,
+        int maxTokensPerSample = 256)
+    {
+        ArgumentNullException.ThrowIfNull(tokenizer);
+        ArgumentNullException.ThrowIfNull(traces);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxTokensPerSample);
+
+        var samples = new List<BpbTokenSample>(traces.Count);
+        for (int i = 0; i < traces.Count; i++)
+        {
+            string text = traces[i] ?? string.Empty;
+            if (text.Length == 0) continue;
+            int[] tokens = tokenizer.Encode(text);
+            if (tokens.Length == 0) continue;
+            if (tokens.Length > maxTokensPerSample)
+            {
+                tokens = tokens[..maxTokensPerSample];
+                text = tokenizer.Decode(tokens);
+            }
+            int byteCount = Encoding.UTF8.GetByteCount(text);
+            if (byteCount > 0)
+                samples.Add(new BpbTokenSample(tokens, byteCount));
+        }
+        return samples;
+    }
+
+    /// <summary>
+    /// Runs <see cref="BpbConsolidationGate.EvaluateTokens"/> between baseline and candidate logit providers.
+    /// </summary>
+    public static BpbConsolidationGateReport EvaluateBpbGate(
+        INextTokenLogitProvider baselineProvider,
+        INextTokenLogitProvider candidateProvider,
+        IReadOnlyList<BpbTokenSample> domainSamples,
+        IReadOnlyList<BpbTokenSample> anchorSamples,
+        BpbGateOptions? gateOptions = null,
+        CancellationToken ct = default)
+    {
+        var gate = new BpbConsolidationGate(gateOptions);
+        return gate.EvaluateTokens(baselineProvider, candidateProvider, domainSamples, anchorSamples, ct);
+    }
+}
+
+/// <summary>
+/// Adapts a <see cref="GgufLoraModel"/> to <see cref="INextTokenLogitProvider"/> so
+/// <see cref="BpbConsolidationGate"/> can score baseline vs. fine-tuned adapters directly inside <c>Glacier.Tune</c>.
+/// </summary>
+public sealed class GgufLoraModelLogitProvider : INextTokenLogitProvider
+{
+    private readonly GgufLoraModel _model;
+    private readonly int _maxSeqLen;
+    private readonly List<int> _tokens;
+
+    public GgufLoraModelLogitProvider(GgufLoraModel model, int maxSeqLen = 512)
+    {
+        _model = model ?? throw new ArgumentNullException(nameof(model));
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxSeqLen);
+        _maxSeqLen = maxSeqLen;
+        _tokens = new List<int>(Math.Min(maxSeqLen, 256));
+    }
+
+    public int VocabSize => _model.VocabSize;
+    public int MaxSeqLen => _maxSeqLen;
+    public int BosTokenId => _model.Tokenizer.BosTokenId;
+
+    public void Reset() => _tokens.Clear();
+
+    public void ForwardToken(int tokenId, int position, Span<float> logitsOut)
+    {
+        if ((uint)tokenId >= (uint)VocabSize)
+            throw new ArgumentOutOfRangeException(nameof(tokenId), tokenId, $"Token ID must be in [0, {VocabSize - 1}].");
+        if (logitsOut.Length < VocabSize)
+            throw new ArgumentException($"Logits buffer length ({logitsOut.Length}) < VocabSize ({VocabSize}).", nameof(logitsOut));
+
+        if (position <= 0)
+            _tokens.Clear();
+        else if (position < _tokens.Count)
+            _tokens.RemoveRange(position, _tokens.Count - position);
+
+        if (_tokens.Count >= _maxSeqLen)
+            _tokens.RemoveAt(0);
+
+        _tokens.Add(tokenId);
+        using var logits = _model.ForwardLastTokenLogits(CollectionsMarshal.AsSpan(_tokens));
+        logits.AsSpan().Slice(0, VocabSize).CopyTo(logitsOut);
     }
 }
