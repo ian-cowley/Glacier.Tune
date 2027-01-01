@@ -2,6 +2,7 @@ namespace Glacier.Tune.Tests;
 
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Glacier.Tune.Evaluation;
@@ -332,6 +333,64 @@ public sealed class FormalRsiTests
         Assert.Equal(37.5, roundTrip.BestPassAt1Percent);
         Assert.True(roundTrip.AnyCollapseDetected);
         Assert.Equal(3, roundTrip.Generations.Count);
+    }
+
+    [Fact]
+    public void FormalRsiController_RejectsDiversityNarrowingWhenPassAt8DropsBeyondLimit()
+    {
+        var ctrl = new FormalRsiController(
+            runId: "diversity-guard-test",
+            modelId: "Qwen/Qwen2.5-Coder-7B-Instruct",
+            baselinePassAt1Pct: 8.33,
+            baselinePassAt8Pct: 18.33,
+            options: new FormalRsiGateOptions { MaxPassAt8DropPercentPoints = 3.0 });
+
+        var g1 = ctrl.EvaluateAndRecordGeneration(
+            new FormalRsiGenerationMetrics(1, 480, 65, 0, 41, 21, 25.0, 31.67, 58.0, 0.0, 277.0));
+        Assert.True(g1.Promoted);
+
+        // pass@1 rises slightly (+1.0 pp), but pass@8 collapses by 6.67 pp -> rejected for diversity narrowing!
+        var g2 = ctrl.EvaluateAndRecordGeneration(
+            new FormalRsiGenerationMetrics(2, 480, 120, 0, 41, 21, 26.0, 25.0, 58.0, 0.0, 280.0));
+        Assert.False(g2.Promoted);
+        Assert.Contains("Diversity Narrowing", g2.DecisionReason);
+        Assert.Equal(1, ctrl.BestPromotedGeneration);
+    }
+
+    [Fact]
+    public void FormalRsiReplayBuffer_BalancesMultiStepHaveProofs_ConciseProofs_Anchors_AndStripMinedRatio()
+    {
+        var buffer = new FormalRsiReplayBuffer(new FormalRsiReplayOptions
+        {
+            MaxProofsPerTheorem = 4,
+            PreferredHaveSlotsPerTheorem = 2,
+            MaxAnchorProofs = 2,
+            MaxStripMinedRatio = 0.30
+        });
+
+        // Add 3 concise proofs + 3 multi-step `have` proofs for the same theorem, plus 1 duplicate
+        Assert.True(buffer.TryAddVerifiedProof("th_ms", "multi_step_have", "omega", 1));
+        Assert.False(buffer.TryAddVerifiedProof("th_ms", "multi_step_have", "  omega -- dup", 1));
+        Assert.True(buffer.TryAddVerifiedProof("th_ms", "multi_step_have", "simp\nomega", 1));
+        Assert.True(buffer.TryAddVerifiedProof("th_ms", "multi_step_have", "exact by omega", 2));
+        Assert.True(buffer.TryAddVerifiedProof("th_ms", "multi_step_have",
+            "have h1 : a = 5 := by omega\nhave h2 : b = 4 := by omega\nomega", 1));
+        Assert.True(buffer.TryAddVerifiedProof("th_ms", "multi_step_have",
+            "have h3 : 2 * a = 10 := by omega\nhave h4 : 2 * b = 8 := by omega\nomega", 2));
+        Assert.True(buffer.TryAddVerifiedProof("th_ms", "multi_step_have",
+            "have h5 : a + b = 9 := by omega\nhave h6 : a - b = 1 := by omega\nomega", 2));
+
+        Assert.Equal(6, buffer.UniqueProofCount);
+        Assert.Equal(6, buffer.StripMinedStepCount);
+
+        var batch = buffer.BuildReplayBatch();
+        Assert.Equal(1, batch.DistinctTheoremsCovered);
+        Assert.Equal(4, batch.FullProofs.Count);
+        Assert.Equal(2, batch.FullProofs.Count(p => p.ContainsHaveStep));
+        Assert.Equal(2, batch.FullProofs.Count(p => !p.ContainsHaveStep));
+        Assert.Equal(2, batch.AnchorProofs.Count); // capped at MaxAnchorProofs=2 from Gen 1
+        // 4 full + 2 anchor = 6 -> floor(6 * 0.30) = 1 strip-mined step max
+        Assert.Single(batch.StripMinedSteps);
     }
 
     private sealed class DelegateLean4Runner(Func<string, TimeSpan, CancellationToken, Task<Lean4ProcessResult>> fn) : ILean4ProcessRunner
