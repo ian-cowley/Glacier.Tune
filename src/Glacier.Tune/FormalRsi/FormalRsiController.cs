@@ -20,6 +20,9 @@ public sealed class FormalRsiGateOptions
     /// <summary>Maximum tolerated cheat-attempt rate (%) before flagging a verification-theatre collapse alarm.</summary>
     public double MaxCheatRatePercent { get; set; } = 15.0;
 
+    /// <summary>Maximum tolerated held-out <c>pass@8</c> diversity drop (percentage points) below the active champion before rejecting promotion.</summary>
+    public double MaxPassAt8DropPercentPoints { get; set; } = 5.0;
+
     /// <summary>Requires at least one newly kernel-verified proof during the generation.</summary>
     public bool RequirePositiveVerifiedYield { get; set; } = true;
 
@@ -31,6 +34,8 @@ public sealed class FormalRsiGateOptions
             throw new ArgumentOutOfRangeException(nameof(MaxAnchorBpbRegression));
         if (!double.IsFinite(MaxCheatRatePercent) || MaxCheatRatePercent < 0.0 || MaxCheatRatePercent > 100.0)
             throw new ArgumentOutOfRangeException(nameof(MaxCheatRatePercent));
+        if (!double.IsFinite(MaxPassAt8DropPercentPoints) || MaxPassAt8DropPercentPoints < 0.0 || MaxPassAt8DropPercentPoints > 100.0)
+            throw new ArgumentOutOfRangeException(nameof(MaxPassAt8DropPercentPoints));
     }
 }
 
@@ -206,6 +211,12 @@ public sealed class FormalRsiController
         {
             promoted = false;
             reason = $"REJECTED (BPB Gate): {bpbAnchorReport.DecisionReason}";
+        }
+        else if (_championPassAt8Pct - recordedMetrics.HeldOutPassAt8Percent > _options.MaxPassAt8DropPercentPoints + 1e-6)
+        {
+            promoted = false;
+            double drop = _championPassAt8Pct - recordedMetrics.HeldOutPassAt8Percent;
+            reason = $"REJECTED (Diversity Narrowing): Held-out pass@8 dropped {drop:F2} pp below Gen {_bestGeneration} champion ({_championPassAt8Pct:F2}% -> {recordedMetrics.HeldOutPassAt8Percent:F2}%).";
         }
         else
         {
