@@ -1,5 +1,21 @@
 # Changelog
 
+## v1.19.0 (2027-01-01)
+
+- **Diversity-Preserving RSI Replay & 7B/8B Production LoRA (`PR #59`):** Added `FormalRsiReplayBuffer` (deterministic replay ordering with bidirectional slot backfill) and `FormalRsiController.MaxPassAt8DropPercentPoints` diversity-narrowing guard. Verified live on Colab T4: `Qwen2.5-Coder-7B-Instruct` 4-gen Lean 4.16 RSI (`pass@1` `8.33% -> 25.00%` [`3.0x`], `pass@8` monotonic `18.33% -> 31.67%`, 30 strip-mined `have` steps, oracle yield `13.57% -> 40.39%`, GSM8K `58.0% -> 66.0%`); `Qwen3-8B` ThinkingCap-8B + `BudgetPolicy` (`-96.70%` `<think>` tokens, loops `96.67% -> 3.33%`, `3.52x` batch latency, `+36.7 pp` over baseline; `278/278` Release tests, `0` AOT/Trim warnings).
+
+## v1.18.0 (2026-12-31)
+
+- **Pillar 27 `Glacier.FormalRsi` (`PR #57`):** Added Native AOT zero-regex `AntiVerificationTheatreAuditor` (nested comment/string stripper, cheat-token & directive blocker, immutable goal-signature lock, fail-closed `#print axioms` whitelist `{propext, Classical.choice, Quot.sound}`), process-sandboxed parallel `Lean4ProofOracle`, `ProofStepStripMiner` (AST-hash dedup), and `FormalRsiController` (monotonic `pass@1`/`pass@8` gate, `BpbConsolidationGate`, collapse alarm, `FormalRsiJsonContext`). Verified live on Colab T4 + Lean v4.16.0 (`Qwen2.5-Coder-3B-Instruct`: `pass@1` `8.33% -> 25.00%`, oracle yield `8.10% -> 27.78%`, `17.8x` less GPU train time vs unfiltered control; `276/276` Release tests).
+
+## v1.17.0 (2026-12-31)
+
+- **WhiteMatterKvMixer, ElasticLoopedBlock & ThinkingCapPipeline (`PR #55`):** Added `WhiteMatterKvMixer` (all-to-all cyclic Jacobi/Gauss-Seidel cross-layer KV mixing with SIMD fwd/bwd & atomic `WMTM` v1 binary I/O; Colab T4 WikiText-2 `-0.35578 bpb` / `-21.85% ppl` at `+0.004%` params), `ElasticLoopedBlock` (Dory-style `K=1..4` shared-weight recurrence with unrolled BPTT, exit-gate BCE, and dynamic early-exit), and `ThinkingCapPipeline` (AOT zero-regex DPO+RPO anti-overthinking LoRA pipeline; Colab T4 `Qwen3-1.7B` r=16 LoRA `2.0x` accuracy `23.3% -> 46.7%`, `-87.5%` `<think>` tokens, `0%` loops, `2.80x` bs=1 latency).
+
+## v1.16.0 (2026-12-30)
+
+- **Pillar 26 Track A Cached Repo-to-LoRA Pipeline (`PR #51`, `PR #53`):** Added `RepoCorpusBuilder` (deterministic secret-scrubbed 20K–100K token packer), `GarageS3AdapterCache` (pure-.NET SigV4 client) + `LocalDiskAdapterCache`, `RepoToLoraPipeline` (`r=8..16`, `<= 32 MB`, `BpbConsolidationGate`, `PostTuneEvaluator` `<= 1%` regression gate), `GgufLoraModelLogitProvider`, single-model `ScoreCorpusBpb`/`BuildBpbReportFromScores` helpers, and `Glacier.Tune.RepoLoraCli`.
+
 ## v1.15.0 (2026-12-26)
 
 - **Pure-C# Verifier-Guided RLVR (`PR #43`):** Added `RlvrTrainer` supporting Dr. GRPO length-unbiased mean-only advantage, DAPO asymmetric clip-higher (`0.20`/`0.28`) + zero-variance group filtering, optional GSPO sequence geometric-mean ratio clipping, and Schulman `k3` KL penalty.
